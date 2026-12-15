@@ -322,7 +322,7 @@ function waves(y, x1 = 50, x2 = 800, rows = 3) {
 }
 
 // Scalloped frame used on some pages.
-function scallopFrame(x1 = 45, y1 = 45, x2 = 805, y2 = 1015, r = 18) {
+function scallopFrame(x1 = 66, y1 = 66, x2 = 784, y2 = 990, r = 18) {
   let d = `M${x1},${y1}`;
   const nx = Math.round((x2 - x1) / (r * 2)), ny = Math.round((y2 - y1) / (r * 2));
   const sx = (x2 - x1) / nx, sy = (y2 - y1) / ny;
@@ -346,7 +346,12 @@ function unicorn(o = {}) {
   const curl = (cx, cy, r, fill) =>
     circle(cx, cy, r, fill) + line(`M${f(cx - r * 0.42)},${f(cy + r * 0.05)} a${f(r * 0.42)},${f(r * 0.42)} 0 1 1 ${f(r * 0.42)},${f(r * 0.42)}`, 0.55);
   const leg = (x, dy, rot, fill) =>
-    g(rect(x - 19, 262 + dy, 38, 116, 17, fill) + rect(x - 21, 362 + dy, 42, 32, 11, P.hoof), rot ? `rotate(${rot} ${x} ${280 + dy})` : '');
+    g(
+      path(`M${x - 21},${255 + dy} L${x + 21},${255 + dy} L${x + 17},${368 + dy} Q${x},${374 + dy} ${x - 17},${368 + dy}Z`, fill) +
+        path(`M${x - 18},${362 + dy} L${x + 18},${362 + dy} L${x + 21},${389 + dy} Q${x + 21},${396 + dy} ${x + 14},${396 + dy} L${x - 14},${396 + dy} Q${x - 21},${396 + dy} ${x - 21},${389 + dy}Z`, P.hoof) +
+        line(`M${x - 8},${380 + dy} L${x - 8},${394 + dy}`, 0.45),
+      rot ? `rotate(${rot} ${x} ${280 + dy})` : '',
+    );
   let out = '';
 
   const pt = !!o.portrait;

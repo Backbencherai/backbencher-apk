@@ -3,9 +3,14 @@ const L = require('./lib.js');
 const { f, circle, ellipse, rect, path, line, g, union, place, star, heart, unicorn } = L;
 
 // Unicorn with feet on ground line gy, centred on cx.
-const UG = (o, cx, gy, s = 1, flip = false) => place(() => unicorn(o), cx, gy - 204 * s, s, flip, 220, 190);
+// Small unicorns can't hold fine detail: swap the flower crown for a bow.
+const tidy = (o, s) => (s < 1.3 && o.flowerCrown ? Object.assign({}, o, { flowerCrown: false, headBow: true }) : o);
+const hero = (svg) => `<g class="hero">${svg}</g>`;
+const UG = (o, cx, gy, s = 1, flip = false) => hero(place(() => unicorn(tidy(o, s)), cx, gy - 206 * s, s, flip, 220, 190));
 // Unicorn centred on (cx, cy)
-const UC = (o, cx, cy, s = 1, flip = false) => place(() => unicorn(o), cx, cy, s, flip, 220, 180);
+const UC = (o, cx, cy, s = 1, flip = false) => hero(place(() => unicorn(tidy(o, s)), cx, cy, s, flip, 220, 180));
+// Backdrop (ground, hills, sea, frames): heroes may stand in front of these.
+const bd = (svg) => `<g class="bd">${svg}</g>`;
 
 // Head-and-shoulders portrait with a ruffled collar hiding the cut.
 function portrait(o = {}) {
@@ -30,7 +35,7 @@ function portrait(o = {}) {
   out += heart(176, 262, 14);
   return out;
 }
-const PC = (o, cx, cy, s = 1, flip = false) => place(() => portrait(o), cx, cy, s, flip, 165, 110);
+const PC = (o, cx, cy, s = 1, flip = false) => hero(place(() => portrait(o), cx, cy, s, flip, 165, 110));
 
 function musicNote(x, y, s = 1, dbl = false) {
   const S = (v) => v * s;
@@ -174,4 +179,4 @@ function petalRing(cx, cy, r, n, len, wid, fill = '#fff', rot0 = 0) {
   return out;
 }
 
-module.exports = { UG, UC, PC, portrait, musicNote, snowflake, snowman, raindrop, kite, planet, pineTree, envelope, shell, starfish, umbrella, picnicBlanket, teacup, shootingStar, bigText, petalRing };
+module.exports = { bd, UG, UC, PC, portrait, musicNote, snowflake, snowman, raindrop, kite, planet, pineTree, envelope, shell, starfish, umbrella, picnicBlanket, teacup, shootingStar, bigText, petalRing };

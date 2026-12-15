@@ -26,10 +26,10 @@ const T = (x, y, size, str, weight = 500, fam = 'Fredoka', fill = '#111', anchor
   `<text x="${x}" y="${y}" font-family="${fam}" font-weight="${weight}" font-size="${size}" text-anchor="${anchor}" fill="${fill}" stroke="none">${str}</text>`;
 
 function titlePage() {
-  let s = L.rainbow(425, 690, 250, 5, 26) + L.cloud(190, 690, 0.9) + L.cloud(660, 690, 0.9);
+  let s = L.rainbow(425, 640, 220, 5, 24) + L.cloud(205, 635, 0.75) + L.cloud(645, 635, 0.75);
   s += X.bigText('MAGICAL', 425, 200, 110) + X.bigText('UNICORNS', 425, 320, 110);
   s += T(425, 395, 44, 'Coloring Book for Kids Ages 4-8', 600);
-  s += L.place(() => L.unicorn({ eye: 'open' }), 425, 720, 0.72, false, 220, 180);
+  s += L.place(() => L.unicorn({ eye: 'open' }), 425, 790, 0.5, false, 220, 180);
   s += B.logoMono(440, 960, 1.25);
   return svgPage(s);
 }

@@ -53,7 +53,8 @@ Click **+ Create → Paperback** and use:
 - **Subtitle:** `50 Cute & Easy Unicorn Designs with Rainbows, Castles, Sweets and More – Fun Activity Book for Girls and Boys`
 - **Series:** `CrayonCub Coloring Books` (add later books to this same series)
 - **Author:** `CrayonCub Press` (or a pen name, for example "Mia Crayon")
-- **Description:** paste this into the editor:
+- **Description, keywords and categories:** use the final, researched versions in **`KDP-LISTING.md`**. Paste the description through the **Source** button. (The draft below is the older version.)
+- Older draft description:
 
 ```
 <b>Let your little one's imagination run wild with 50 magical unicorns!</b>
