@@ -148,6 +148,16 @@ class FundamentalsEngine:
             return 100.0 if a == "GBP" else 0.01
         return self.cache.get(("fx", a, b), 3600, lambda: self.p.quote(f"{a}{b}=X").price)
 
+    def to_base(self, symbol: str) -> float:
+        """Units of the firm's currency per unit of the security's. Raises when the rate is unknown: a size in the wrong
+        currency is worse than none."""
+        if symbol.upper().endswith((".NS", ".BO")) and self.s.base_currency == "INR":
+            return 1.0
+        cur = self.info(symbol).get("currency")
+        if not cur:
+            raise DataUnavailable(f"The currency of {symbol} is unknown, so it cannot be sized in {self.s.base_currency}")
+        return self.fx(cur, self.s.base_currency)
+
     def core(self, symbol: str) -> dict:
         def load():
             info, st = self.info(symbol), self.p.statements(symbol)
@@ -181,6 +191,20 @@ class FundamentalsEngine:
         cover = tw / sum(w.values())
         return {"score": sum(ok[k] * w[k] for k in ok) / tw if tw and cover >= 0.6 else None, "coverage": cover, "pillars": pil, "weights": w, "model": "trained" if champ and champ.get("pillar_weights") else "default"}
 
+    def beta(self, symbol: str, info: dict) -> tuple[float, str]:
+        """Two years of weekly returns against the benchmark, shrunk a third of the way to 1 (Blume). Vendor betas for
+        Indian shares are measured against a foreign index and can be far off, so they are only used elsewhere."""
+        if symbol.upper().endswith((".NS", ".BO")):
+            try:
+                w = pd.concat([self.prices(x, "3y")[0].AdjClose for x in (symbol, self.s.benchmark)], axis=1, join="inner").resample("W-FRI").last().pct_change().dropna().tail(104)
+                if len(w) >= 52 and w.iloc[:, 1].var() > 0:
+                    return clip(2 / 3 * float(w.cov().iloc[0, 1] / w.iloc[:, 1].var()) + 1 / 3, 0.3, 2.5), f"{len(w)} weekly returns against {self.s.benchmark}, adjusted"
+            except DataUnavailable:
+                pass
+            return 1.0, "Not enough price history, so the market average is used"
+        v = num(info.get("beta"))
+        return (clip(v, 0.3, 2.5), "Data provider") if v else (1.0, "Not available, so the market average is used")
+
     def valuation(self, symbol: str, d: dict) -> dict:
         if d["fin"]:
             return {"status": "NOT_APPLICABLE", "reason": "Free cash flow valuation does not suit banks, lenders and insurers"}
@@ -190,7 +214,7 @@ class FundamentalsEngine:
         px = num(d["info"].get("currentPrice")) or num(d["info"].get("regularMarketPrice"))
         if len(fs) < 2 or not sh or not px or np.mean(fs) <= 0:
             return {"status": "UNAVAILABLE", "reason": "Needs at least two years of free cash flow with a positive average"}
-        beta = clip(num(d["info"].get("beta")) or 1.0, 0.4, 2.0)
+        beta, beta_from = self.beta(symbol, d["info"])
         rf, erp = a.get("risk_free", self.s.risk_free_rate), a.get("equity_risk_premium", self.s.equity_risk_premium)
         ke, debt, E = rf + beta * erp, d["ps"][0]["debt"] or 0, d["mcap"] or px * sh
         kd = clip(div(abs(d["ps"][0]["interest"] or 0), debt) or rf + 0.02, rf, 0.15) if debt else 0
@@ -204,7 +228,11 @@ class FundamentalsEngine:
         except InsufficientData as e:
             return {"status": "UNAVAILABLE", "reason": e.message}
         grid = [[None if w <= t + 0.01 else dcf(float(np.mean(fs)), g, w, t, n, nd, sh) for t in (tg - 0.01, tg, tg + 0.01)] for w in (wacc - 0.01, wacc, wacc + 0.01)]
-        return {"status": "OK", "fair_value": v, "price": px, "upside": v / px - 1, "assumptions": {"wacc": wacc, "growth": g, "terminal_growth": tg, "years": n, "beta": beta, "base_fcf": float(np.mean(fs)), "net_debt": nd},
+        # Free cash flow after heavy investment says little about a business that is still building. When the answer is
+        # more than twice, or less than half, the market price, the inputs are the likelier error, so nothing acts on it.
+        far = not 0.5 <= v / px <= 2
+        return {"status": "UNRELIABLE" if far else "OK", "reason": "This is more than twice or less than half the market price, which usually means the cash flows do not represent the business (heavy investment, for example). Recommendations ignore it." if far else None,
+                "fair_value": v, "price": px, "upside": v / px - 1, "assumptions": {"wacc": wacc, "growth": g, "terminal_growth": tg, "years": n, "beta": beta, "beta_source": beta_from, "base_fcf": float(np.mean(fs)), "net_debt": nd},
                 "sensitivity": {"wacc": [wacc - 0.01, wacc, wacc + 0.01], "terminal_growth": [tg - 0.01, tg, tg + 0.01], "values": grid}}
 
     def benchmarks(self, symbol: str, d: dict) -> dict:

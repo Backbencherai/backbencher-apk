@@ -160,12 +160,21 @@ def create_app(settings: Settings | None = None, provider=None) -> FastAPI:
                 log.exception("maintenance failed")
             await asyncio.sleep(6 * 3600)
 
+    async def reference_loop() -> None:
+        while True:
+            try:
+                await asyncio.to_thread(sv.update_reference)
+            except Exception:
+                log.exception("reference update failed")
+            await asyncio.sleep(3600)
+
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         loop = asyncio.get_running_loop()
         sv.on_event = lambda x, p: loop.call_soon_threadsafe(sv.hub.publish_news, x, p)
         sv.hub.start()
-        tasks = [asyncio.create_task(news_loop()), asyncio.create_task(nightly_loop())]
+        tasks = [asyncio.create_task(news_loop()), asyncio.create_task(nightly_loop()), asyncio.create_task(reference_loop())]
+        sv.bg.submit(sv.warm)
         yield
         for t in tasks:
             t.cancel()

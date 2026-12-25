@@ -3,8 +3,8 @@ import { type Any, enc, useApi } from "../api";
 import { useStream } from "../stream";
 import { Diverge, LAYOUT, Load, Plot, Table, Tile, n, sg, tone, when, words } from "../ui";
 
-const row = (k: string, s: Any, note?: string) => [<>{k}{note && <span className="muted"> {note}</span>}</>, <Diverge v={s.score} />, <span className={tone(s.score, 0.15)}>{sg(s.score)}</span>, s.std_error != null ? `±${n(1.96 * s.std_error)}` : "–", s.n, !s.n ? "No news" : !s.reliable ? "Too few" : s.significant ? "Clear" : "Unclear"];
-const HEAD = ["", "", "Score", "95% range", "Articles", "Signal"];
+const row = (k: string, s: Any, note?: string) => [<>{k}{note && <span className="muted"> {note}</span>}</>, <Diverge v={s.score} />, <span className={tone(s.score, 0.15)}>{sg(s.score)}</span>, s.std_error != null ? `±${n(1.96 * s.std_error)}` : "–", s.n ? `${s.stories} (${s.n})` : "0", !s.n ? "No news" : !s.reliable ? "Too few" : s.significant ? "Clear" : "Unclear"];
+const HEAD = ["", "", "Score", "95% range", "Stories (articles)", "Signal"];
 
 function Daily({ d }: { d: Any[] }) {
   const { data, layout } = useMemo(() => ({

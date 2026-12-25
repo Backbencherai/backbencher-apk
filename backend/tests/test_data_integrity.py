@@ -14,7 +14,7 @@ from terminal.engines.news import NewsEngine, categorise, mentions
 from terminal.engines.sentiment import aggregate, bucket_of
 from terminal.instruments import reference as ref
 from terminal.streaming import Client, Hub, TickFilter
-from terminal.util import DataUnavailable, InvalidInput, TTLCache, utcnow
+from terminal.util import DataUnavailable, InvalidInput, TTLCache, iso, utcnow
 
 from .conftest import BONDS, bhavcopy
 
@@ -246,3 +246,40 @@ def test_heavy_jobs_cannot_deadlock(sv):
     with ThreadPoolExecutor(12) as ex:
         fs = [ex.submit(outer if i % 2 else inner, i) for i in range(12)]
         [f.result(timeout=20) for f in fs]
+
+
+def test_similar_company_names_are_not_confused():
+    from terminal.engines.news import NOT_NEWS, mentions, namesakes, without
+    own = ["Reliance", "RIL", "Reliance Industries"]
+    rx = namesakes(own, ["Reliance Power", "Reliance Infrastructure", "Reliance Industrial Infrastructure", "Reliance Industries", "Tata Power"])
+    hit = lambda t: any(mentions(a, without(rx, t)) for a in own)
+    for t in ("Reliance Power Ltd. shares jump", "RELIANCE POWER hits upper circuit", "Reliance Infra wins case", "Reliance Industrial Infrastructure Q2",
+              "India towards self-reliance in urea", "Growing reliance on imports", "India's Reliance on Russian Oil"):
+        assert not hit(t), t
+    for t in ("Reliance shares gain", "RELIANCE INDUSTRIES Q2", "Reliance Industries signs deal", "Reliance Retail opens stores", "Reliance's biogas bet",
+              "Reliance and Reliance Power both fall", "Reliance power business grows"):
+        assert hit(t), t
+    assert NOT_NEWS.search("Reliance Share Price Today - Live NSE/BSE") and not NOT_NEWS.search("Reliance share price falls 4% after results")
+
+
+def test_beta_is_measured_against_the_benchmark(sv):
+    import numpy as np
+    b, src = sv.fund.beta("RELIANCE.NS", {"beta": 0.147})
+    assert "weekly returns" in src and 0.3 <= b <= 2.5
+    m = sv.fund.beta(sv.s.benchmark + ".NS", {})  # unknown symbol still gives a finite answer
+    assert np.isfinite(m[0])
+
+
+def test_one_event_in_many_papers_is_one_story():
+    import numpy as np
+
+    from terminal.engines.sentiment import aggregate, stories
+    now = utcnow()
+    mk = lambda s, d, scope="company": {"score": s, "confidence": 1.0, "relevance": 1.0, "published_at": iso(now - timedelta(days=d)), "scope": scope}
+    rows = [mk(-0.9, 1) for _ in range(30)] + [mk(0.5, 1), mk(0.5, 2), mk(0.5, 3)] + [mk(-0.9, 20)]
+    vec = np.array([[1, 0, 0, 0]] * 30 + [[0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1], [1, 0, 0, 0]], float)
+    k = stories(rows, vec)
+    assert len(set(k[:30])) == 1 and len(set(k)) == 5  # the same words 19 days earlier are another event
+    plain = aggregate(rows, None, now)["score"]
+    a = aggregate([r | {"story": i} for r, i in zip(rows, k, strict=True)], None, now)
+    assert a["n"] == 34 and a["stories"] == 5 and a["score"] > plain + 0.2 and a["n_effective"] < 6

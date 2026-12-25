@@ -40,8 +40,8 @@ def size(price: float, stop: float, vol: float, equity: float, adv: float, s: Se
 
 
 class RecommendationEngine:
-    def __init__(self, db: Database, s: Settings, fundamentals: Callable, technicals: Callable, volatility: Callable, sentiment: Callable, prices: Callable, portfolio_vol: Callable, simulated: bool):
-        self.db, self.s, self.f, self.t, self.v, self.n, self.prices, self.pv, self.sim = db, s, fundamentals, technicals, volatility, sentiment, prices, portfolio_vol, simulated
+    def __init__(self, db: Database, s: Settings, fundamentals: Callable, technicals: Callable, volatility: Callable, sentiment: Callable, prices: Callable, portfolio_vol: Callable, simulated: bool, to_base: Callable[[str], float] = lambda s: 1.0):
+        self.db, self.s, self.f, self.t, self.v, self.n, self.prices, self.pv, self.sim, self.fx = db, s, fundamentals, technicals, volatility, sentiment, prices, portfolio_vol, simulated, to_base
 
     def recommend(self, symbol: str, equity: float, horizon: str = "auto", holdings: dict[str, float] | None = None, user: str | None = None) -> dict:
         if not (math.isfinite(equity) and equity > 0) or horizon not in ("auto", "short", "long"):
@@ -87,6 +87,11 @@ class RecommendationEngine:
         bars, issues = self.prices(symbol)
         late = str(bars.index[-1].date()) < mc.last_completed_session(symbol).isoformat()
         gate("Prices are current", not late, f"Latest completed bar: {bars.index[-1].date()}")
+        rate = 1.0
+        try:
+            rate = self.fx(symbol)
+        except TerminalError as e:
+            gate("Exchange rate", False, e.message)
         gate("Clean price history", not any("corporate action" in i for i in issues), "; ".join(issues) or "No issues", False)
         gate("Volatility model validated", V["validation"]["status"] == "VALIDATED", "Walk-forward checks: " + ", ".join(k.replace("_", " ") for k, ok in V["validation"]["checks"].items() if not ok) + " failed" if V["validation"]["status"] != "VALIDATED" else "Walk-forward checks passed", False)
         bt = T["backtest"]
@@ -94,7 +99,7 @@ class RecommendationEngine:
         d = 1 if sc >= ENTRY else -1 if sc <= -ENTRY else 0
         gate("Signal is strong enough", d != 0, f"Combined score {sc:+.2f}, and ±{ENTRY} is needed")
         agree = [k for k, x in sig.items() if x * d > 0.05]
-        gate("Two engines agree", len(agree) >= 2, ("Agreeing: " + ", ".join(agree)) if agree else "No engine supports a direction")
+        gate("Two engines agree", len(agree) >= 2, ("Agreeing: " if len(agree) > 1 else "Two engines must agree, and the only one in favour is ") + ", ".join(agree) if agree else "No engine supports a direction")
         contracts = self.db.all("SELECT * FROM contracts WHERE underlying=? AND kind='future' AND expiry>? ORDER BY expiry LIMIT 1", (symbol.rsplit(".", 1)[0], utcnow().date().isoformat())) if symbol.endswith((".NS", ".BO")) else []
         indian = mc.calendar_code(symbol) == "XBOM"
         if d < 0 and indian and not contracts:
@@ -124,8 +129,8 @@ class RecommendationEngine:
         soft = sum(1 for g in fails if not g["blocking"])
         conf = clip(0.35 + 0.65 * (abs(sc) - ENTRY) / (0.8 - ENTRY), 0.35, 1) * cov * 0.8**soft
         adv = float((bars.Volume).tail(20).median())
-        z = size(px, stop, vol, equity, adv, self.s, conf)
-        m = margin(px, z["quantity"], d, vol, h, contracts[0]["lot_size"] if contracts else None)
+        z = size(px * rate, stop * rate, vol, equity, adv, self.s, conf) | {"currency": self.s.base_currency, "exchange_rate": rate}
+        m = margin(px * rate, z["quantity"], d, vol, h, contracts[0]["lot_size"] if contracts else None)
         be = 1 / (1 + rr)
         out = base | {"action": "LONG" if d > 0 else "SHORT", "confidence": conf, "confidence_label": "HIGH" if conf >= 0.6 else "MEDIUM" if conf >= 0.35 else "LOW", "agreeing": agree, "strategy": {"entry": px, "stop": stop, "target": target, "reward_to_risk": rr, "breakeven_win_rate": be,
               "instrument": "Futures" if d < 0 and indian else "Cash equity"}, "holding": hold, "position": z, "margin": m,

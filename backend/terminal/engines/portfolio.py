@@ -43,8 +43,8 @@ def var_backtest(r: np.ndarray, c: float = 0.95, win: int = 250) -> dict | None:
 
 
 class PortfolioEngine:
-    def __init__(self, s: Settings, prices: Callable, vol: Callable[[str], dict]):
-        self.s, self.prices, self.vol = s, prices, vol
+    def __init__(self, s: Settings, prices: Callable, vol: Callable[[str], dict], to_base: Callable[[str], float] = lambda s: 1.0):
+        self.s, self.prices, self.vol, self.fx = s, prices, vol, to_base
 
     def _panel(self, symbols: list[str], period: str = "3y") -> pd.DataFrame:
         """Aligned total-return prices. Pairs of exchanges are joined on common dates only."""
@@ -171,6 +171,10 @@ class PortfolioEngine:
             if tot > 0:
                 W["current_holdings"] = {s: current.get(s, 0) / tot for s in symbols}
         last = px.iloc[-1]
+        rate = {x: self.fx(x) for x in symbols}
+        last = {x: float(last[x]) * rate[x] for x in symbols}
+        if any(r != 1 for r in rate.values()):
+            warn.append("Foreign securities are sized in rupees at today's rate. Their volatility leaves out currency moves")
         plans = {}
         for k, w in W.items():
             if isinstance(w, str):

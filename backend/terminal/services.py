@@ -24,9 +24,9 @@ from .engines.training import TrainingEngine
 from .engines.volatility import VolatilityEngine
 from .instruments import reference as ref
 from .instruments.search import SecurityMaster
-from .market_calendar import session_state
+from .market_calendar import last_completed_session, session_state
 from .streaming import Hub
-from .util import DataUnavailable, InvalidInput, TerminalError, TTLCache, iso, utcnow
+from .util import DataUnavailable, InvalidInput, TerminalError, TTLCache, iso, parse_iso, utcnow
 
 log = logging.getLogger(__name__)
 
@@ -63,8 +63,8 @@ class Services:
         self.news = NewsEngine(self.db, self.p, self.master, self.nlp, s, self.fund.info)
         self.sent = SentimentEngine(self.db, self.news, self.nlp)
         self.vol = VolatilityEngine(self.db, s, self.sent, self.fund)
-        self.port = PortfolioEngine(s, self.fund.prices, self.volatility)
-        self.rec = RecommendationEngine(self.db, s, self.fundamentals, self.technicals, self.volatility, self.sentiment, lambda x: self.fund.prices(x), self.port.expected_volatility, self.p.simulated)
+        self.port = PortfolioEngine(s, self.fund.prices, self.volatility, self.fund.to_base)
+        self.rec = RecommendationEngine(self.db, s, self.fundamentals, self.technicals, self.volatility, self.sentiment, lambda x: self.fund.prices(x), self.port.expected_volatility, self.p.simulated, self.fund.to_base)
         self.hub = Hub(self.p, s)
 
     def _promoted(self) -> None:
@@ -125,6 +125,7 @@ class Services:
             except TerminalError as e:
                 log.info("news refresh failed for %s: %s", sym, e)
             return self.vol.analyse(sym)
+        self.start_backfill(sym)
         return self._run(("vol", sym), 1800, go)
 
     def start_backfill(self, sym: str) -> None:
@@ -139,11 +140,33 @@ class Services:
             except TerminalError as e:
                 self._backfilled.pop(sym, None)
                 log.info("backfill failed for %s: %s", sym, e)
-                return
-            if n:
+                n = 0
+            if n + self.sent.score_backlog(sym):
                 self.cache.forget(("sent", sym)); self.cache.forget(("vol", sym))
-                self.on_event(sym, {"backfilled": n, "new": 0})
+                self.on_event(sym, {"backfilled": max(n, 1), "new": 0})
         self.bg.submit(go)
+
+    def warm(self) -> None:
+        """Load the language models before the first analyst needs them."""
+        _ = self.nlp.finbert, self.nlp.embedder, self.nlp.spacy, self.nlp.stopwords
+
+    def update_reference(self) -> None:
+        """Keep the NSE company list (weekly) and F&O contracts (daily) current. A failure leaves the old data in place."""
+        if self.p.simulated or not self.s.auto_reference:
+            return
+        last = self.db.one("SELECT MAX(updated_at) d FROM equities WHERE source='nse'")["d"]
+        if not last or (utcnow() - parse_iso(last)).days >= 7:
+            try:
+                log.info("loaded %d NSE companies", ref.import_nse_master(self.db))
+                self.master.reload()
+                self.news.cache.drop()
+            except TerminalError as e:
+                log.warning("%s", e.message)
+        try:
+            if got := ref.fetch_bhavcopy(self.db, last_completed_session("RELIANCE.NS")):
+                log.info("loaded the F&O bhavcopy: %s", got)
+        except (TerminalError, ValueError) as e:
+            log.warning("F&O bhavcopy not loaded: %s", e)
 
     # ---- instruments ---------------------------------------------------------------------------------------
     def spot(self, sym: str) -> float | None:
@@ -222,13 +245,18 @@ class Services:
         out = []
         for r in self.db.all("SELECT symbol, quantity, avg_price FROM positions WHERE user_id=? ORDER BY symbol", (uid,)):
             px = self.spot(r["symbol"])
-            out.append(r | {"price": px, "value": px and px * r["quantity"], "pnl": px and (px - r["avg_price"]) * r["quantity"]})
+            try:
+                k = self.fund.to_base(r["symbol"])
+            except TerminalError:
+                k = None
+            ok = px is not None and k is not None
+            out.append(r | {"price": px, "value": px * k * r["quantity"] if ok else None, "pnl": (px - r["avg_price"]) * k * r["quantity"] if ok else None})
         return out
 
     def recommend(self, sym: str, equity: float, horizon: str, user: dict) -> dict:
         pos = self.positions(user["id"])
         if bad := [p["symbol"] for p in pos if p["value"] is None]:
-            raise DataUnavailable(f"No price for your holding {bad[0]}, so portfolio risk cannot be measured")
+            raise DataUnavailable(f"No price or exchange rate for your holding {bad[0]}, so portfolio risk cannot be measured")
         r = self.rec.recommend(sym, equity, horizon, {p["symbol"]: p["value"] for p in pos}, user["username"])
         self.db.audit(user["username"], "recommendation", id=r["id"], symbol=sym, action=r["action"])
         self.cache.get(("lastrec", user["id"], sym), 0, lambda: None)

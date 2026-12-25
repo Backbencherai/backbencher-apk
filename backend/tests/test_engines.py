@@ -83,21 +83,19 @@ def test_portfolio_volatility_uses_signs(sv):
     assert one > 0 and hedge < both
 
 
-def test_recommendation_respects_every_limit(sv, user):
-    acts = set()
-    for s in (Y, "ITC.NS", "TCS.NS", "SBIN.NS"):
-        r = sv.recommend(s, 1e7, "auto", user)
-        acts.add(r["action"])
-        if r["action"] == "NO TRADE":
-            assert r["reason"]
-            continue
+def test_recommendation_respects_every_limit(sv, user, monkeypatch):
+    ref.import_bhavcopy(sv.db, bhavcopy(spot=sv.technicals(Y)["close"], step=100))  # futures make a short possible
+    for sign, horizon, want in ((1, "auto", "LONG"), (1, "short", "LONG"), (-1, "short", "SHORT")):
+        with monkeypatch.context() as m:
+            _force(sv, m, sign)
+            r = sv.recommend(Y, 1e7, horizon, user)
+        assert r["action"] == want, r.get("reason")
         p, st = r["position"], r["strategy"]
         d = 1 if r["action"] == "LONG" else -1
         assert (st["entry"] - st["stop"]) * d > 0 and (st["target"] - st["entry"]) * d > 0
         assert p["loss_at_stop"] <= 1e7 * 0.005 + 1 and p["weight"] <= 0.10 and all(p["quantity"] <= v for v in p["limits"].values())
         assert r["portfolio"]["expected_volatility_after"] <= 0.021
-    assert "LONG" in acts and "NO TRADE" in acts
-    assert sv.db.one("SELECT COUNT(*) n FROM recommendations WHERE simulated=1")["n"] == 4
+    assert sv.db.one("SELECT COUNT(*) n FROM recommendations WHERE simulated=1")["n"] == 3
 
 
 def test_no_recommendation_without_prices(sv, user, monkeypatch):
@@ -134,6 +132,20 @@ def test_indian_shares_are_not_shorted_overnight(sv, user, monkeypatch):
     assert r["action"] == "SHORT" and r["strategy"]["instrument"] == "Futures" and r["margin"]["futures_lot_size"] == 250
     o = r["option_structure"]
     assert o["name"] == "Bear put spread" and o["payoff"]["max_loss"] < 0 < o["payoff"]["max_profit"] and not o["payoff"]["unlimited_loss"]
+
+
+def test_foreign_shares_are_sized_in_rupees(sv, user, monkeypatch):
+    _force(sv, monkeypatch, 1)
+    a = sv.recommend(Y, 1e7, "short", user)["position"]
+    monkeypatch.setattr(sv.rec, "fx", lambda s: 85.0)
+    b = sv.recommend(Y, 1e7, "short", user)["position"]
+    assert b["loss_at_stop"] <= 1e7 * 0.005 and b["quantity"] == pytest.approx(a["quantity"] / 85, abs=1)
+
+    def dead(s):
+        raise DataUnavailable("no rate")
+    monkeypatch.setattr(sv.rec, "fx", dead)
+    r = sv.recommend(Y, 1e7, "short", user)
+    assert r["action"] == "NO TRADE" and r["reason"] == "no rate"
 
 
 def test_tiny_capital_gives_no_trade(sv, user, monkeypatch):

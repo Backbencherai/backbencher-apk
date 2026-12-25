@@ -8,6 +8,7 @@ import re
 import threading
 from collections import Counter
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
 from rapidfuzz import fuzz
@@ -21,7 +22,7 @@ from .nlp import NLP
 
 log = logging.getLogger(__name__)
 CATEGORIES: list[tuple[str, re.Pattern]] = [(k, re.compile(p, re.I)) for k, p in (
-    ("scandal_legal", r"\b(fraud|scam|scandal|probe|investigat\w*|raid\w*|lawsuit|sued|penalt\w+|fined|bribe\w*|money laundering|insider trading|whistle.?blower|embezzl\w*|show.?cause|arrest\w*)\b"),
+    ("scandal_legal", r"\b(fraud|scam|scandal|probe|investigat\w*|raid\w*|lawsuit|sued|penalt\w+|fined|bribe\w*|money laundering|insider trading|whistle.?blower|embezzl\w*|show.?cause|arrest\w*|disputes?|settle[sd]?|settlement|arbitrat\w+|tribunal|high court|supreme court|litigation)\b"),
     ("governance", r"\b(governance|board (?:meeting|of directors)|auditor|resign\w*|appoint\w*|CEO|CFO|chairman|managing director|promoter|pledge\w*|shareholders?' meeting|AGM|annual general meeting|proxy)\b"),
     ("earnings_call", r"\b(earnings call|conference call|con.?call|guidance|management commentary|investor (?:day|meet)|analyst meet)\b"),
     ("financials", r"\b(results?|profit|revenue|earnings|EBITDA|margins?|net income|PAT|quarter(?:ly)?|Q[1-4]|dividend|bonus issue|buyback|estimates|NPAs?)\b"),
@@ -38,10 +39,45 @@ def categorise(text: str) -> str:
     return next((k for k, p in CATEGORIES if p.search(text)), "general")
 
 
+# Pages that are always online and carry a new date every day. They say nothing about what happened.
+NOT_NEWS = re.compile(r"\b(?:share|stock) price (?:today|live)\b|\blive (?:share|stock) price\b|\bstock forecast & analyst\b|\bshare price target 20\d\d\b.*\b20\d\d\b|\bhistorical (?:prices|data)\b", re.I)
+# Company groups whose unlisted or delisted members are missing from the exchange list.
+UNLISTED = ("Reliance Capital", "Reliance General", "Reliance Home Finance", "Reliance Nippon", "Reliance Securities", "Reliance ADAG", "Reliance Group")
+
+
 def mentions(alias: str, text: str) -> bool:
-    """Short all-caps aliases (ITC, SAIL, LIC) match case-sensitively, so "sail" is not Steel Authority."""
-    flags = 0 if alias.isupper() and len(alias) <= 5 or " " not in alias and len(alias) <= 5 else re.I
-    return re.search(rf"(?<!\w){re.escape(alias)}(?!\w)", text, flags) is not None
+    """Short aliases (ITC, SAIL, LIC) match case-sensitively, so "sail" is not Steel Authority. Longer single words
+    need a capital and no hyphen, so "self-reliance" and "reliance on oil" are not Reliance Industries."""
+    flags = 0 if " " not in alias and len(alias) <= 5 else re.I
+    for m in re.finditer(rf"(?<![\w-]){re.escape(alias)}(?!\w)", text, flags):
+        if " " in alias or m[0][0].isupper() and not (alias == "Reliance" and re.match(r"\s+(?:up)?on\b", text[m.end():], re.I)):
+            return True
+    return False
+
+
+def short_name(name: str) -> str:
+    return re.sub(r"\s*\b(limited|ltd\.?|inc\.?|corporation|corp\.?|plc|company)\b\.?,?", "", name, flags=re.I).strip(" ,.")
+
+
+def namesakes(own: list[str], others: list[str]) -> re.Pattern | None:
+    """Matches other companies whose names begin with one of ours: Reliance Power for Reliance, HDFC Life for HDFC.
+    The next word may be shortened, as in "Reliance Infra", unless that would also match our own name."""
+    pats = set()
+    for a in own:
+        for o in others:
+            if o.lower().startswith(a.lower() + " ") and not any(x.lower().startswith(o.lower()) for x in own):
+                word = o[len(a):].split()[0]
+                stem = rf"{re.escape(a)}\s+{re.escape(word[:5])}\w*"
+                if any(re.match(stem, x, re.I) for x in own):
+                    stem = rf"{re.escape(a)}\s+{re.escape(word)}\b"
+                if not any(re.match(stem, x, re.I) for x in own):
+                    pats.add(stem)
+    return re.compile(r"(?<!\w)(?:" + "|".join(sorted(pats, key=len, reverse=True)) + ")", re.I) if pats else None
+
+
+def without(rx: re.Pattern | None, text: str) -> str:
+    """Blank out namesakes. A lower-case second word ("Reliance power business") is ordinary prose, so it stays."""
+    return rx.sub(lambda m: " " if m[0].split()[-1][0].isupper() else m[0], text) if rx else text
 
 
 def article_id(title: str) -> str:
@@ -67,8 +103,9 @@ class NewsEngine:
                 except DataUnavailable:
                     info = {}
             name = c.name if c else (info or {}).get("longName") or symbol
-            short = re.sub(r"\s*\b(limited|ltd\.?|inc\.?|corporation|corp\.?|plc|company)\b\.?,?", "", name, flags=re.I).strip(" ,.")
+            short = short_name(name)
             al = list(dict.fromkeys([*(c.aliases if c else ()), short]))
+            others = [*UNLISTED, *(n for o in self.m.companies.values() if o is not c for n in (short_name(o.name), *o.aliases))]
             peers = []
             for p in self.m.peers(symbol, info):
                 pc = self.m.company(p)
@@ -78,8 +115,11 @@ class NewsEngine:
                         nm = self.info(p).get("shortName") or p
                     except DataUnavailable:
                         continue
+                if nm.upper() == p.split(".")[0].upper() and not (pc and pc.aliases):
+                    continue  # a bare ticker is not a name: "WTO" would bring in the World Trade Organization
+                nm = nm if pc and pc.aliases else short_name(nm)
                 peers.append({"symbol": p, "name": nm, "aliases": list(pc.aliases) if pc and pc.aliases else [nm]})
-            return {"symbol": symbol, "name": name, "aliases": al, "peers": peers, "industry": (c.industry if c else None) or (info or {}).get("industry"),
+            return {"symbol": symbol, "name": name, "aliases": al, "namesakes": namesakes(al, others), "peers": peers, "industry": (c.industry if c else None) or (info or {}).get("industry"),
                     "indian": symbol.upper().endswith((".NS", ".BO")) or bool(c)}
         return self.cache.get(("profile", symbol), 6 * 3600, load)
 
@@ -102,7 +142,8 @@ class NewsEngine:
         res: list[tuple[str, float, str | None]] = []
         for a, t, en in zip(arts, texts, ents, strict=True):
             hit = lambda als, a=a, t=t: 1.0 if any(mentions(x, a.title) for x in als) else 0.6 if any(mentions(x, t) for x in als) else 0.0  # noqa: E731
-            c = hit(prof["aliases"])
+            own = without(prof["namesakes"], t)
+            c = 1.0 if any(mentions(x, without(prof["namesakes"], a.title)) for x in prof["aliases"]) else 0.6 if any(mentions(x, own) for x in prof["aliases"]) else 0.0
             if c and any(any(mentions(x, e) for x in prof["aliases"]) for e in en):
                 c = min(1.0, c + 0.1)
             peer = max(((hit(p["aliases"]), p["symbol"]) for p in prof["peers"]), default=(0.0, None))
@@ -127,6 +168,8 @@ class NewsEngine:
         for a in arts:
             if why := self.freshness(a, now, oldest):
                 rejected[why] += 1
+            elif NOT_NEWS.search(a.title):
+                rejected["not_news"] += 1
             else:
                 fresh.append(a)
         fresh.sort(key=lambda a: a.published_at)
@@ -177,9 +220,11 @@ class NewsEngine:
                 if prof["industry"]:
                     jobs.append(("web:industry", lambda: self.p.web_news(f'{prof["industry"]} industry{" India" if prof["indian"] else ""}', oldest)))
             arts, src = [], {}
-            for name, fn in jobs:
+            with ThreadPoolExecutor(len(jobs), thread_name_prefix="news") as ex:
+                running = [(name, ex.submit(fn)) for name, fn in jobs]
+            for name, f in running:
                 try:
-                    got = fn()
+                    got = f.result()
                     arts += got
                     src[name] = {"ok": True, "items": len(got)}
                 except DataUnavailable as e:

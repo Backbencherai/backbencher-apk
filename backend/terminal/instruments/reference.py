@@ -20,6 +20,7 @@ from ..util import DataUnavailable, InvalidInput, iso, num, utcnow
 
 SEED = Path(__file__).parent.parent / "seed" / "equities.csv"
 NSE_MASTER_URL = "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv"
+BHAVCOPY_URL = "https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_{:%Y%m%d}_F_0000.csv.zip"
 MAX_ROWS = 400_000
 FO_TYPES = {"STF": "future", "IDF": "future", "STO": "option", "IDO": "option"}
 
@@ -62,6 +63,21 @@ def _csv(content: bytes) -> pd.DataFrame:
         raise InvalidInput(f"The file has more than {MAX_ROWS:,} rows")
     df.columns = [c.strip() for c in df.columns]
     return df
+
+
+def fetch_bhavcopy(db: Database, day: date) -> dict | None:
+    """Load a session's F&O file from NSE. Returns None if it is already loaded or not published yet."""
+    have = db.one("SELECT MAX(trade_date) d FROM contracts")["d"]
+    if have and have >= day.isoformat():
+        return None
+    try:
+        r = requests.get(BHAVCOPY_URL.format(day), timeout=40, headers={"User-Agent": "Mozilla/5.0"})
+        if r.status_code == 404:
+            return None
+        r.raise_for_status()
+    except requests.RequestException as e:
+        raise DataUnavailable("NSE did not return the F&O bhavcopy. Download it and upload it on the System page instead.") from e
+    return import_bhavcopy(db, r.content)
 
 
 def import_bhavcopy(db: Database, content: bytes) -> dict:

@@ -29,10 +29,37 @@ def bucket_of(age_days: float) -> str:
     return "short" if age_days <= SHORT_D else "mid" if age_days <= MID_D else "long" if age_days > LONG_D else "unassigned"
 
 
+def stories(rows: list[dict], vec: np.ndarray, days: float = 4, same: float = 0.62) -> list[int]:
+    """Group headlines about one event: close in meaning to the story's first headline and within a few days of its latest."""
+    out, lead = [0] * len(rows), []
+    for i in sorted(range(len(rows)), key=lambda k: rows[k]["published_at"]):
+        t = parse_iso(rows[i]["published_at"])
+        near = [(float(vec[i] @ vec[s["i"]]), k) for k, s in enumerate(lead) if rows[s["i"]]["scope"] == rows[i]["scope"] and t - s["last"] <= timedelta(days=days)]
+        best = max(near, default=(0.0, -1))
+        if best[0] >= same:
+            out[i] = best[1]
+            lead[best[1]]["last"] = t
+        else:
+            out[i] = len(lead)
+            lead.append({"i": i, "last": t})
+    return out
+
+
+def _collapse(rows: list[dict]) -> list[dict]:
+    """One row per story, so that an event printed by thirty papers is one piece of evidence and not thirty.
+    Wide coverage still counts for more, but only logarithmically."""
+    g = defaultdict(list)
+    for i, r in enumerate(rows):
+        g[r.get("story", f"single{i}")].append(r)
+    return [{"score": float(np.mean([r["score"] for r in x])), "confidence": float(np.mean([r["confidence"] for r in x])), "published_at": max(r["published_at"] for r in x),
+             "relevance": max(r["relevance"] for r in x) * (1 + np.log(len(x)))} for x in g.values()]
+
+
 def aggregate(rows: list[dict], half_life: float | None, now: datetime) -> dict:
-    """Weighted mean on -1..1 with a standard error based on effective sample size."""
+    """Weighted mean of stories on -1..1 with a standard error based on effective sample size."""
     if not rows:
-        return {"score": None, "n": 0, "label": "NO DATA", "reliable": False}
+        return {"score": None, "n": 0, "stories": 0, "label": "NO DATA", "reliable": False}
+    n, rows = len(rows), _collapse(rows)
     w = np.array([r["relevance"] * max(0.05, r["confidence"]) * (0.5 ** ((now - parse_iso(r["published_at"])).total_seconds() / 86400 / half_life) if half_life else 1.0) for r in rows])
     x = np.array([r["score"] for r in rows])
     m = float(np.average(x, weights=w))
@@ -40,7 +67,7 @@ def aggregate(rows: list[dict], half_life: float | None, now: datetime) -> dict:
     sd = float(np.sqrt(np.average((x - m) ** 2, weights=w)))
     se = sd / np.sqrt(neff) if neff > 1 else None
     sig = se is not None and len(rows) >= MIN_ARTICLES and abs(m) > 1.96 * se
-    return {"score": m, "std_error": se, "dispersion": sd, "n": len(rows), "n_effective": neff, "positive": int((x > 0.15).sum()), "negative": int((x < -0.15).sum()),
+    return {"score": m, "std_error": se, "dispersion": sd, "n": n, "stories": len(rows), "n_effective": neff, "positive": int((x > 0.15).sum()), "negative": int((x < -0.15).sum()),
             "label": "POSITIVE" if m > 0.15 else "NEGATIVE" if m < -0.15 else "NEUTRAL", "significant": sig, "reliable": len(rows) >= MIN_ARTICLES}
 
 
@@ -48,8 +75,8 @@ class SentimentEngine:
     def __init__(self, db: Database, news: NewsEngine, nlp: NLP):
         self.db, self.news, self.nlp = db, news, nlp
 
-    def score_texts(self, texts: list[str], names: tuple[str, ...] = ()) -> tuple[str, list[dict]]:
-        fb = self.nlp.finbert_scores(texts)
+    def score_texts(self, texts: list[str], names: tuple[str, ...] = (), background: bool = False) -> tuple[str, list[dict]]:
+        fb = self.nlp.finbert_scores(texts, background)
         out = []
         for i, t in enumerate(texts):
             lm, hits = self.nlp.lm_score(t, names)
@@ -63,7 +90,14 @@ class SentimentEngine:
                             "detail": {**p, "lm": lm, "lm_hits": hits, "models_disagree": bool(hits and f * lm < -0.1)}})
         return (LEXICON if fb is None else FULL), out
 
-    def scored(self, symbol: str, since: datetime) -> tuple[str, list[dict]]:
+    def score_backlog(self, symbol: str) -> int:
+        """Score older headlines. Slow on a CPU, so this runs in the background only."""
+        since, before = utcnow() - timedelta(days=3 * 365), self.db.one("SELECT COUNT(*) n FROM sentiment")["n"]
+        self.scored(symbol, since, backlog=True)
+        return self.db.one("SELECT COUNT(*) n FROM sentiment")["n"] - before
+
+    def scored(self, symbol: str, since: datetime, backlog: bool = False) -> tuple[str, list[dict]]:
+        """Articles with scores. Old ones that FinBERT has not reached yet are left out unless `backlog` is set."""
         rows = self.news.articles(symbol, since)
         model = LEXICON if self.nlp.finbert is None else FULL
         have: dict[str, dict] = {}
@@ -72,10 +106,14 @@ class SentimentEngine:
             q = ids[i:i + 500]
             have |= {r["article_id"]: r for r in self.db.all(f"SELECT * FROM sentiment WHERE model=? AND article_id IN({','.join('?' * len(q))})", (model, *q))}
         todo = [r for r in rows if r["id"] not in have]
+        if model == FULL and not backlog:
+            cut = iso(utcnow() - timedelta(days=32))
+            todo = [r for r in todo if r["published_at"] >= cut]
+            rows = [r for r in rows if r["id"] in have or r["published_at"] >= cut]
         if todo:
             prof = self.news.profile(symbol)
             names = (prof["name"], *prof["aliases"], *(a for p in prof["peers"] for a in p["aliases"]))
-            _, sc = self.score_texts([f"{r['title']}. {r['summary'] or ''}".strip() for r in todo], names)
+            _, sc = self.score_texts([f"{r['title']}. {r['summary'] or ''}".strip() for r in todo], names, backlog)
             with self.db.tx() as c:
                 for r, s in zip(todo, sc, strict=True):
                     c.execute("INSERT OR REPLACE INTO sentiment VALUES(?,?,?,?,?,?)", (r["id"], model, s["score"], s["confidence"], json.dumps(s["detail"]), iso(utcnow())))
@@ -86,6 +124,9 @@ class SentimentEngine:
         now = utcnow()
         model, rows = self.scored(symbol, now - timedelta(days=3 * 365))
         month = [r for r in rows if parse_iso(r["published_at"]) >= now - timedelta(days=31)]
+        if month and (vec := self.nlp.embed([r["title"] for r in month])) is not None:
+            for r, k in zip(month, stories(month, vec), strict=True):
+                r["story"] = k
         co = [r for r in rows if r["scope"] == "company"]
         co_m = [r for r in month if r["scope"] == "company"]
         by_age = defaultdict(list)

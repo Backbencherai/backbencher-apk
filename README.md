@@ -5,8 +5,9 @@ A multi-window market terminal for research on Indian equities, run in a web bro
 ## Before using it with real money
 
 - **Market data.** Prices, statements and most news come from Yahoo Finance through `yfinance`. This is unofficial, can be delayed or wrong, and Yahoo's terms limit it to personal use. Get a licensed feed and add it as a `MarketDataProvider` (`backend/terminal/data/provider.py`).
-- **Futures, options and bonds.** Yahoo has no Indian contracts or bonds. They come from files you load each day, so they are end-of-day prices. Model values are recalculated from the live share price.
+- **Futures, options and bonds.** Yahoo has no Indian contracts or bonds. Futures and options come from the daily file NSE publishes, which the terminal downloads itself. Bonds come from a price sheet you load. Both are end-of-day prices. Model values are recalculated from the live share price.
 - **Volatility accuracy.** Do not expect 21-day forecasts to land within two volatility points; most do not. The Volatility tab shows the measured hit rate for each share, and the System page records every forecast against the outcome.
+- **Currency.** Capital and position sizes are in rupees. Foreign shares are converted at the current rate, and refused if there is no rate.
 - **Margins** are estimates. Check them with your broker.
 - **Assumptions and risk limits** in `backend/terminal/config.py` are starting values. Someone responsible for risk should set them.
 
@@ -36,9 +37,10 @@ To try it with invented data, set `TERMINAL_DATA_PROVIDER=simulated`. A red bann
 
 | When | What |
 |---|---|
-| After market close | Load the NSE F&O bhavcopy (UDiFF) and your bond price sheet on the System page, or with `import-bhavcopy` and `import-bonds` |
+| After market close | Load your bond price sheet on the System page, or with `import-bonds` |
 | After market close | `resolve-forecasts` compares past volatility forecasts with what happened |
-| Weekly | `refresh-master` updates the list of NSE companies |
+
+The terminal checks NSE every hour for the F&O file and every week for the company list. If NSE cannot be reached, upload the files on the System page. Set `TERMINAL_AUTO_REFERENCE=false` to turn this off.
 
 ### Roles
 

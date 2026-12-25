@@ -49,6 +49,7 @@ class Settings(BaseSettings):
     risk_free_rate: float = 0.065
     equity_risk_premium: float = 0.07
     tax_rate: float = 0.25
+    base_currency: str = "INR"  # capital, holdings and position sizes are in this currency
     benchmark: str = "^NSEI"
     trading_days: int = 252
 
@@ -58,6 +59,9 @@ class Settings(BaseSettings):
     target_position_vol: float = 0.02  # max contribution of one position to annual portfolio vol
     max_adv_participation: float = 0.05
     round_trip_cost_bps: float = 30.0
+
+    # Load the NSE company list and the end-of-day F&O file automatically
+    auto_reference: bool = True
 
     heavy_workers: int = 3
 

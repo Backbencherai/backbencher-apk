@@ -4,6 +4,8 @@ from __future__ import annotations
 import logging
 import re
 import threading
+import time
+from contextlib import contextmanager
 from functools import cached_property
 
 import numpy as np
@@ -17,6 +19,18 @@ LEGAL = re.compile(r"\b(?:Private |Pvt\.? )?(?:Limited|LIMITED|Ltd|LTD)\b\.?")
 class NLP:
     def __init__(self, s: Settings):
         self.s, self._lock, self._m, self.errors = s, threading.RLock(), {}, {}
+        self._waiting = 0  # analyst requests in progress, which background scoring gives way to
+        self._count = threading.Lock()
+
+    @contextmanager
+    def _front(self):
+        with self._count:
+            self._waiting += 1
+        try:
+            yield
+        finally:
+            with self._count:
+                self._waiting -= 1
 
     def _get(self, key: str, load):
         with self._lock:
@@ -80,18 +94,28 @@ class NLP:
             return frozenset(stopwords.words("english"))
         return self._get("nltk_stopwords", load) or frozenset("the a an of to in on for and or is are was were with as at by from its it this that".split())
 
-    def finbert_scores(self, texts: list[str]) -> list[dict] | None:
+    def finbert_scores(self, texts: list[str], background: bool = False) -> list[dict] | None:
+        if background:
+            return self._finbert(texts, True)
+        with self._front():
+            return self._finbert(texts, False)
+
+    def _finbert(self, texts: list[str], background: bool) -> list[dict] | None:
         fb = self.finbert
         if fb is None:
             return None
         import torch
         tok, mdl, lab = fb
-        out = []
+        order = sorted(range(len(texts)), key=lambda i: len(texts[i]))  # similar lengths together means less padding
+        texts, out = [texts[i] for i in order], []
         for i in range(0, len(texts), 16):
+            while background and self._waiting:
+                time.sleep(0.05)
             with self._lock, torch.inference_mode():
                 p = torch.softmax(mdl(**tok(texts[i:i + 16], padding=True, truncation=True, max_length=256, return_tensors="pt")).logits, -1).numpy()
             out += [{"positive": float(r[lab["positive"]]), "negative": float(r[lab["negative"]]), "neutral": float(r[lab["neutral"]])} for r in p]
-        return out
+        back = dict(zip(order, out, strict=True))
+        return [back[i] for i in range(len(out))]
 
     def lm_score(self, text: str, names: tuple[str, ...] = ()) -> tuple[float, int]:
         """Loughran-McDonald polarity and the number of dictionary hits behind it.
@@ -110,14 +134,14 @@ class NLP:
         m = self.embedder
         if m is None:
             return None
-        with self._lock:
+        with self._front(), self._lock:
             return np.asarray(m.encode(texts, normalize_embeddings=True, show_progress_bar=False))
 
     def entities(self, texts: list[str]) -> list[list[str]]:
         n = self.spacy
         if n is None:
             return [[] for _ in texts]
-        with self._lock:
+        with self._front(), self._lock:
             return [sorted({e.text for e in d.ents if e.label_ in ("ORG", "PERSON", "GPE")}) for d in n.pipe(texts, batch_size=32)]
 
     def keywords(self, text: str) -> list[str]:
