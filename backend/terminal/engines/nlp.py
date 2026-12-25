@@ -1,0 +1,129 @@
+"""Lazy NLP model loading. A model that cannot load is reported in status(); it is never silently replaced."""
+from __future__ import annotations
+
+import logging
+import re
+import threading
+from functools import cached_property
+
+import numpy as np
+
+from ..config import Settings
+
+log = logging.getLogger(__name__)
+LEGAL = re.compile(r"\b(?:Private |Pvt\.? )?(?:Limited|LIMITED|Ltd|LTD)\b\.?")
+
+
+class NLP:
+    def __init__(self, s: Settings):
+        self.s, self._lock, self._m, self.errors = s, threading.RLock(), {}, {}
+
+    def _get(self, key: str, load):
+        with self._lock:
+            if key not in self._m:
+                try:
+                    self._m[key] = load()
+                    self.errors.pop(key, None)
+                except Exception as e:  # any loader failure means "this model is off", with the reason kept
+                    log.warning("NLP model %s unavailable: %s", key, e)
+                    self._m[key], self.errors[key] = None, f"{type(e).__name__}: {" ".join(str(e).replace("*", "").split())[:160]}"
+            return self._m[key]
+
+    def retry(self) -> None:
+        with self._lock:
+            self._m = {k: v for k, v in self._m.items() if v is not None}
+
+    @property
+    def finbert(self):
+        def load():
+            if not self.s.enable_transformers:
+                raise RuntimeError("Transformers are switched off in config")
+            from transformers import AutoModelForSequenceClassification, AutoTokenizer
+            kw = {"revision": self.s.finbert_revision} if self.s.finbert_revision else {}
+            tok = AutoTokenizer.from_pretrained(self.s.finbert_model, **kw)
+            mdl = AutoModelForSequenceClassification.from_pretrained(self.s.finbert_model, **kw).eval()
+            labels = {v.lower(): int(k) for k, v in mdl.config.id2label.items()}
+            if not {"positive", "negative", "neutral"} <= set(labels):
+                raise RuntimeError(f"Unexpected FinBERT labels {labels}")
+            return tok, mdl, labels
+        return self._get("finbert", load)
+
+    @property
+    def embedder(self):
+        def load():
+            if not self.s.enable_transformers:
+                raise RuntimeError("Transformers are switched off in config")
+            from sentence_transformers import SentenceTransformer
+            return SentenceTransformer(self.s.embedding_model, revision=self.s.embedding_revision, device="cpu")
+        return self._get("sentence_transformer", load)
+
+    @property
+    def spacy(self):
+        def load():
+            import spacy
+            return spacy.load("en_core_web_sm", disable=["lemmatizer", "tagger", "parser", "attribute_ruler"])
+        return self._get("spacy", load)
+
+    @cached_property
+    def lm(self):
+        import pysentiment2 as ps
+        return ps.LM()
+
+    @cached_property
+    def stopwords(self) -> frozenset[str]:
+        def load():
+            import nltk
+            from nltk.corpus import stopwords
+            d = str((self.s.data_dir / "nltk_data").resolve())  # filled by `terminal fetch-models`
+            if d not in nltk.data.path:
+                nltk.data.path.insert(0, d)
+            return frozenset(stopwords.words("english"))
+        return self._get("nltk_stopwords", load) or frozenset("the a an of to in on for and or is are was were with as at by from its it this that".split())
+
+    def finbert_scores(self, texts: list[str]) -> list[dict] | None:
+        fb = self.finbert
+        if fb is None:
+            return None
+        import torch
+        tok, mdl, lab = fb
+        out = []
+        for i in range(0, len(texts), 16):
+            with self._lock, torch.inference_mode():
+                p = torch.softmax(mdl(**tok(texts[i:i + 16], padding=True, truncation=True, max_length=256, return_tensors="pt")).logits, -1).numpy()
+            out += [{"positive": float(r[lab["positive"]]), "negative": float(r[lab["negative"]]), "neutral": float(r[lab["neutral"]])} for r in p]
+        return out
+
+    def lm_score(self, text: str, names: tuple[str, ...] = ()) -> tuple[float, int]:
+        """Loughran-McDonald polarity and the number of dictionary hits behind it.
+
+        Company names are removed first: "Limited" is a negative word in this dictionary, so without this every
+        "XYZ Limited ..." headline would score negative."""
+        for n in sorted(names, key=len, reverse=True):
+            text = re.sub(rf"(?<!\w){re.escape(n)}(?!\w)", " ", text, flags=re.I)
+        text = LEGAL.sub(" ", text)
+        with self._lock:
+            s = self.lm.get_score(self.lm.tokenize(text))
+        n = int(s["Positive"] + s["Negative"])
+        return (float(s["Positive"] - s["Negative"]) / n if n else 0.0), n
+
+    def embed(self, texts: list[str]) -> np.ndarray | None:
+        m = self.embedder
+        if m is None:
+            return None
+        with self._lock:
+            return np.asarray(m.encode(texts, normalize_embeddings=True, show_progress_bar=False))
+
+    def entities(self, texts: list[str]) -> list[list[str]]:
+        n = self.spacy
+        if n is None:
+            return [[] for _ in texts]
+        with self._lock:
+            return [sorted({e.text for e in d.ents if e.label_ in ("ORG", "PERSON", "GPE")}) for d in n.pipe(texts, batch_size=32)]
+
+    def keywords(self, text: str) -> list[str]:
+        from nltk.tokenize import RegexpTokenizer
+        return [w for w in RegexpTokenizer(r"[A-Za-z][A-Za-z&'-]{2,}").tokenize(text.lower()) if w not in self.stopwords and not re.fullmatch(r"(ltd|limited|shares?|stocks?|india|says?)", w)]
+
+    def status(self) -> dict:
+        return {k: ("not loaded yet" if k not in self._m else "ready" if self._m[k] is not None else f"unavailable: {self.errors.get(k)}")
+                for k in ("finbert", "sentence_transformer", "spacy", "nltk_stopwords")}

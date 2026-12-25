@@ -1,0 +1,12 @@
+__pycache__/
+.venv/
+node_modules/
+dist/
+*.db*
+/data/
+backend/data/
+.env
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+test-results/
