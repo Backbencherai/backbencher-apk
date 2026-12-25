@@ -1,0 +1,22 @@
+import { useState } from "react";
+import { type Any, ApiError, api, useApi } from "../api";
+import { useStream } from "../stream";
+import { Load, Status, Table, Tile, n, pct, when, words } from "../ui";
+
+const FILES: [string, string, string][] = [["bhavcopy", "NSE F&O bhavcopy", "UDiFF CSV or zip. Loads every futures and options contract for the day."], ["bonds", "Bond price sheet", "CSV with isin, issuer, symbol, name, coupon_pct, coupon_freq, maturity, face_value, clean_price, price_date, rating, day_count."], ["master", "NSE equity list", "EQUITY_L.csv. Loads every NSE company."]];
+export function System({ user }: { user: Any }) {
+  const q = useApi("/status"), sc = useApi("/scorecard"), au = useApi(user.role === "admin" ? "/audit" : null), rc = useApi("/recommendations");
+  const live = useStream();
+  const [m, setM] = useState<{ t: string; bad?: boolean; rows?: Any[] } | null>(null);
+  const up = async (k: string, f: File) => { setM(null); const b = new FormData(); b.append("file", f); try { const r = await api(`/reference/${k}`, { method: "POST", body: b }); setM({ t: Object.entries(r).map(([a, v]) => `${words(a)}: ${v}`).join(", ") }); q.reload(); } catch (e) { const x = e as ApiError; setM({ t: x.message, bad: true, rows: x.detail?.errors ?? x.detail?.missing_columns?.map((c: string) => ({ error: `missing column ${c}` })) }); } };
+  return <div className="page"><Load q={q} what="system status">{(d) => { const f = live.feed ?? d.feed; return <>
+    <section><h3>Live data</h3><div className="tiles"><Tile label="Provider">{words(f.provider)}</Tile><Tile label="Stream" sub={f.error}>{words(f.stream)}</Tile><Tile label="Last tick">{f.seconds_since_tick == null ? "–" : `${n(f.seconds_since_tick, 0)} s ago`}</Tile><Tile label="Reconnects">{f.reconnects}</Tile><Tile label="Rejected ticks">{Object.entries(f.rejected_ticks).map(([k, v]) => `${v} ${words(k).toLowerCase()}`).join(", ") || "None"}</Tile></div></section>
+    <section><h3>Language models</h3><ul className="checks">{Object.entries<string>(d.models).map(([k, v]) => <li key={k}><Status kind={v === "ready" ? "good" : v === "not loaded yet" ? "idle" : "bad"}>{words(k)}</Status> <span className="muted">{v}</span></li>)}</ul>{user.role === "admin" && <button onClick={() => api("/models/retry", { method: "POST" }).then(q.reload)}>Retry failed models</button>}</section>
+    <section><h3>Reference data</h3><div className="tiles"><Tile label="NSE companies">{n(d.instruments, 0)}</Tile><Tile label="F&O contracts" sub={d.derivatives.d}>{n(d.derivatives.n, 0)}</Tile><Tile label="Bonds" sub={d.bonds.d}>{n(d.bonds.n, 0)}</Tile></div>
+      {user.role !== "analyst" && FILES.map(([k, l, h]) => <div className="bar flat" key={k}><label className="btn file">{l}<input type="file" accept=".csv,.zip" onChange={(e) => { if (e.target.files?.[0]) up(k, e.target.files[0]); e.target.value = ""; }} /></label><span className="muted">{h}</span></div>)}
+      {m && <div className={`note ${m.bad ? "bad" : "good"}`} role={m.bad ? "alert" : "status"}>{m.t}{m.rows && <ul>{m.rows.slice(0, 15).map((r, i) => <li key={i}>{r.row && `Row ${r.row}: `}{r.error}</li>)}</ul>}</div>}</section></>; }}</Load>
+    <section><h3>Volatility forecast record</h3><p className="muted">Every forecast is logged when it is made and compared with what happened once its period ends.</p><Load q={sc} what="record">{(d) => <Table left={2} head={["Forecast", "Days", "Made", "Finished", "Within ±2 pts", "Average error"]} rows={d.rows.map((r: Any) => [r.kind === "normal" ? "Normal" : "With news", r.horizon, r.logged, r.resolved, pct(r.within_2_pts, 0), r.resolved ? `${n(r.mae_pts, 1)} pts` : "–"])} />}</Load></section>
+    <section><h3>Recent recommendations</h3><Load q={rc} what="recommendations">{(d) => d.length ? <Table left={3} head={["#", "Security", "Action", "Confidence", "By", "When"]} rows={d.map((r: Any) => [r.id, r.symbol, words(r.action.toLowerCase()), r.payload.confidence_label ? words(r.payload.confidence_label.toLowerCase()) : "–", r.user, when(r.created_at)])} /> : <div className="empty">None yet.</div>}</Load></section>
+    {user.role === "admin" && <section><h3>Audit log</h3><Load q={au} what="audit log">{(d) => <Table left={4} head={["When", "User", "Action", "Detail"]} rows={d.slice(0, 100).map((r: Any) => [when(r.at), r.user ?? "system", r.action, <span className="wrap">{r.detail}</span>])} />}</Load></section>}
+  </div>;
+}

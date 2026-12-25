@@ -1,0 +1,10 @@
+services:
+  terminal:
+    build: .
+    restart: unless-stopped
+    env_file: [{ path: .env, required: false }]
+    volumes: [terminal-data:/data]
+    # Local only. Put a reverse proxy with HTTPS in front before anyone else connects.
+    ports: ["127.0.0.1:8000:8000"]
+volumes:
+  terminal-data:
