@@ -71,7 +71,7 @@ try {
 
   await view("Portfolio");
   await page.getByRole("button", { name: "Build portfolio" }).click();
-  await page.getByRole("button", { name: "Risk parity", exact: true }).waitFor();
+  await page.getByRole("button", { name: "Risk parity", exact: true }).waitFor({ timeout: 90000 }); // fits a volatility model for every share: about 25 s on two cores
   await page.waitForTimeout(800);
   await page.locator('[aria-label="Efficient frontier"] .main-svg').first().waitFor();
   await linear("Efficient frontier", 0, 1);
