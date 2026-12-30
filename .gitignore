@@ -1,0 +1,14 @@
+__pycache__/
+.venv/
+node_modules/
+dist/
+libegarch.so
+*.db*
+/data/
+backend/data/
+.env
+backbencher-terminal-vercel.zip
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+test-results/

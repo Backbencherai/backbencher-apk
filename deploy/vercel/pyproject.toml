@@ -1,0 +1,43 @@
+[project]
+name = "backbencher-terminal-web"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "fastapi", "pydantic-settings", "python-multipart", "argon2-cffi", "exchange-calendars",
+  "yfinance", "beautifulsoup4", "lxml", "requests", "rapidfuzz", "numpy", "pandas", "scipy",
+  "scikit-learn", "ta", "pysentiment2", "nltk", "onnxruntime==1.20.1", "tokenizers", "openpyxl", "defusedxml",
+]
+[tool.uv]
+package = false
+# Pulled in by the packages above but never used here
+override-dependencies = [
+  "sympy ; sys_platform == 'never'", "coloredlogs ; sys_platform == 'never'",
+  "huggingface-hub ; sys_platform == 'never'",
+]
+constraint-dependencies = [
+  "argon2-cffi==25.1.0",
+  "beautifulsoup4==4.15.0",
+  "curl-cffi==0.17.1",
+  "defusedxml==0.7.1",
+  "exchange-calendars==4.13.4",
+  "fastapi==0.168.4",
+  "lxml==6.2.1",
+  "nltk==3.10.4",
+  "numpy==2.5.5",
+  "openpyxl==3.1.5",
+  "pandas==3.1.2",
+  "protobuf==7.37.1",
+  "pydantic==2.14.4",
+  "pydantic-core==2.50.5",
+  "pydantic-settings==2.16.4",
+  "pysentiment2==0.1.1",
+  "python-multipart==0.0.37",
+  "rapidfuzz==4.0.1",
+  "requests==2.34.2",
+  "scikit-learn==1.10.0",
+  "scipy==1.18.1",
+  "starlette==1.11.2",
+  "ta==0.11.0",
+  "tokenizers==0.23.3",
+  "yfinance==1.9.0",
+]
