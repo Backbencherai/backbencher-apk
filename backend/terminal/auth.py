@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import secrets
+import threading
+import time
 from datetime import timedelta
 
 from argon2 import PasswordHasher
@@ -84,3 +87,43 @@ class Auth:
     @staticmethod
     def _pub(u: dict) -> dict:
         return {"id": u["id"], "username": u["username"], "role": u["role"]}
+
+
+class SharedPassword:
+    """Sign-in for compact hosting, where no user table survives a restart. Without a password the site is open.
+
+    The cookie holds an expiry time signed with a key derived from the password, so every instance can check it and
+    changing the password signs everyone out."""
+    USER = {"id": 0, "username": "guest", "role": "analyst"}
+
+    def __init__(self, s: Settings):
+        self.s, self._lock, self._fails = s, threading.Lock(), []
+        self.key = hashlib.scrypt(s.password.encode(), salt=b"backbencher-terminal", n=2**14, r=8, p=1) if s.password else None
+
+    def _sign(self, body: str) -> str:
+        return hmac.new(self.key or b"", body.encode(), hashlib.sha256).hexdigest()
+
+    def login(self, username: str, password: str) -> tuple[str, dict]:
+        if self.key is None:
+            return "", self.USER
+        with self._lock:
+            now = time.time()
+            self._fails = [t for t in self._fails if t > now - self.s.login_lockout_minutes * 60]
+            if len(self._fails) >= self.s.login_max_failures * 4:
+                raise AuthError("Too many failed logins. Try again later.")
+            if not hmac.compare_digest(password.encode(), self.s.password.encode()):
+                self._fails.append(now)
+                raise AuthError("Wrong password")
+        body = str(int(now + self.s.session_hours * 3600))
+        return f"{body}.{self._sign(body)}", self.USER
+
+    def resolve(self, token: str | None) -> dict:
+        if self.key is None:
+            return self.USER
+        body, _, sig = (token or "").partition(".")
+        if body.isdigit() and hmac.compare_digest(sig.encode(), self._sign(body).encode()) and int(body) > time.time():
+            return self.USER
+        raise AuthError("Sign in required")
+
+    def logout(self, token: str | None) -> None:
+        pass

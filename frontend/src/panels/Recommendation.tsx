@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { type Any, ApiError, api, enc } from "../api";
+import { drawings, mode } from "../mode";
 import { Diverge, Status, Table, Tile, money, n, pct, sg, words } from "../ui";
 
 export function Recommendation({ symbol, onDone }: { symbol: string; onDone: () => void }) {
@@ -10,7 +11,9 @@ export function Recommendation({ symbol, onDone }: { symbol: string; onDone: () 
   const run = async () => {
     localStorage.setItem("capital", cap);
     set({ busy: true });
-    try { const d = await api(`/recommend/${enc(symbol)}`, { json: { capital: Number(cap), horizon: hz } }); set({ d, sym: symbol }); onDone(); }
+    try { const d = await api(`/recommend/${enc(symbol)}`, { json: { capital: Number(cap), horizon: hz } }); set({ d, sym: symbol });
+      if (mode.hosted) { const r = (x: number[]) => x.map((v) => Math.round(v * 100) / 100), g = d.action === "NO TRADE" ? null : d.strategy; drawings.set(symbol, JSON.stringify({ entry: g?.entry, stop: g?.stop, target: g?.target, ...(d.cone && { dates: d.cone.dates, hi: r(d.cone.hi), lo: r(d.cone.lo) }) })); }
+      onDone(); }
     catch (e) { set({ e: (e as ApiError).message }); }
   };
   const d = s.d?.symbol === symbol ? s.d : null;
@@ -39,7 +42,7 @@ export function Recommendation({ symbol, onDone }: { symbol: string; onDone: () 
       <Table head={["Engine", "", "Signal"]} rows={[...Object.entries(d.signals).map(([k, v]) => [words(k), <Diverge v={v as number} />, sg(v)]), ...Object.entries(d.missing).map(([k, v]) => [words(k), "", <span className="muted">{v as string}</span>])]} />
       {d.outlook && <><h4>Likely range (two times in three)</h4><Table head={["Trading days", "Low", "High"]} rows={Object.values(d.outlook.one_sigma_range).map((r: Any) => [r.days, n(r.low), n(r.high)])} /></>}
       <h4>Checks</h4><ul className="checks">{[...fails, ...d.gates.filter((g: Any) => g.passed)].map((g: Any) => <li key={g.name}><Status kind={g.passed ? "good" : g.blocking ? "bad" : "warn"}>{g.name}</Status> <span className="muted">{g.detail}</span></li>)}</ul>
-      <p className="muted">{d.disclaimer} Saved as #{d.id}.</p>
+      <p className="muted">{d.disclaimer}{!mode.hosted && ` Saved as #${d.id}.`}</p>
     </>}
   </div>;
 }

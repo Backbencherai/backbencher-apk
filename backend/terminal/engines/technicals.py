@@ -1,4 +1,4 @@
-"""Technicals engine. Indicators come from `ta`, the interactive chart from Plotly, the printable one from mplfinance."""
+"""Technicals engine. Indicators come from `ta`. Plotly draws the interactive chart in the browser and mplfinance the printable one."""
 from __future__ import annotations
 
 import io
@@ -118,16 +118,27 @@ def analyse(px: pd.DataFrame, weights: dict[str, float], cost_bps: float) -> dic
 
 
 def figure(px: pd.DataFrame, res: dict, bars: int = 252, overlays: tuple[str, ...] = ("sma50", "sma200", "bands", "levels", "signals"), strategy: dict | None = None, cone: dict | None = None) -> dict:
-    import plotly.graph_objects as go
-    from plotly.subplots import make_subplots
+    """Plotly figure as plain data. The browser draws it, so the Python package is not needed."""
     full = indicators(px)
     d, ind = px.tail(bars), full.tail(bars)
-    f = make_subplots(rows=4, cols=1, shared_xaxes=True, vertical_spacing=0.025, row_heights=[0.58, 0.12, 0.14, 0.16])
-    f.add_trace(go.Candlestick(x=d.index, open=d.Open, high=d.High, low=d.Low, close=d.Close, name="Price", showlegend=False, increasing={"line": {"color": C["up"], "width": 1}, "fillcolor": C["up"]},
-                               decreasing={"line": {"color": C["down"], "width": 1}, "fillcolor": C["down"]}), 1, 1)
+    x = [str(t.date()) for t in d.index]
+    data: list[dict] = []
+    shapes: list[dict] = []
+    notes: list[dict] = []
 
-    def line(y, name, color, row=1, **k):
-        f.add_trace(go.Scatter(x=d.index, y=y, name=name, mode="lines", line={"color": color, "width": k.pop("width", 1.5), "dash": k.pop("dash", "solid")}, showlegend=k.pop("legend", row == 1), **k), row, 1)
+    def add(row: int, **t) -> None:
+        data.append({"x": x, "xaxis": "x" if row == 1 else f"x{row}", "yaxis": "y" if row == 1 else f"y{row}", **t})
+
+    def line(y, name, color, row=1, width=1.5, dash="solid", legend=None, **k) -> None:
+        add(row, type="scatter", mode="lines", y=y.tolist(), name=name, line={"color": color, "width": width, "dash": dash}, showlegend=row == 1 if legend is None else legend, **k)
+
+    def level(y, row, color, width=1.0, dash="solid", opacity=1.0, text=None, right=False, size=10, ink=C["muted"]) -> None:
+        r = "" if row == 1 else str(row)
+        shapes.append({"type": "line", "xref": f"x{r} domain", "yref": f"y{r}", "x0": 0, "x1": 1, "y0": y, "y1": y, "opacity": opacity, "line": {"color": color, "width": width, "dash": dash}})
+        if text:
+            notes.append({"xref": f"x{r} domain", "yref": f"y{r}", "x": 1 if right else 0, "y": y, "xanchor": "right" if right else "left", "yanchor": "top" if right else "bottom", "showarrow": False, "text": text, "font": {"size": size, "color": ink}, "bgcolor": C["bg"]})
+    add(1, type="candlestick", open=d.Open.tolist(), high=d.High.tolist(), low=d.Low.tolist(), close=d.Close.tolist(), name="Price", showlegend=False,
+        increasing={"line": {"color": C["up"], "width": 1}, "fillcolor": C["up"]}, decreasing={"line": {"color": C["down"], "width": 1}, "fillcolor": C["down"]})
     if "bands" in overlays:
         line(ind.bb_high, "Bollinger", C["muted"], width=1, dash="dot", legendgroup="bb", hoverinfo="skip")
         line(ind.bb_low, "Bollinger low", C["muted"], width=1, dash="dot", legend=False, legendgroup="bb", fill="tonexty", fillcolor="rgba(156,156,156,0.06)", hoverinfo="skip")
@@ -137,39 +148,40 @@ def figure(px: pd.DataFrame, res: dict, bars: int = 252, overlays: tuple[str, ..
     if "levels" in overlays:
         for kind, col in (("support", C["up"]), ("resistance", C["down"])):
             for i, z in enumerate(res["levels"][kind][:3]):
-                f.add_hline(y=z["price"], line={"color": col, "width": 1, "dash": "dash"}, opacity=0.55, row=1, col=1, annotation_text=f"{kind[0].upper()}{i + 1} {z['price']:,.2f}",
-                            annotation_position="top left", annotation_font={"size": 10, "color": C["muted"]}, annotation_bgcolor=C["bg"])
+                level(z["price"], 1, col, dash="dash", opacity=0.55, text=f"{kind[0].upper()}{i + 1} {z['price']:,.2f}")
     if "signals" in overlays:
-        for s, sym, col, off in (("BUY", "triangle-up", C["up"], 0.985), ("SELL", "triangle-down", C["down"], 1.015)):
-            g = [x for x in res["recent_signals"] if x["signal"] == s and pd.Timestamp(x["date"]) >= d.index[0]]
+        for s, mark, col, off in (("BUY", "triangle-up", C["up"], 0.985), ("SELL", "triangle-down", C["down"], 1.015)):
+            g = [v["date"] for v in res["recent_signals"] if v["signal"] == s and pd.Timestamp(v["date"]) >= d.index[0]]
             if g:
-                ds = [pd.Timestamp(x["date"]) for x in g]
-                f.add_trace(go.Scatter(x=ds, y=[(d.Low if s == "BUY" else d.High)[t] * off for t in ds], mode="markers", name=f"{s.title()} signal", marker={"symbol": sym, "size": 11, "color": col, "line": {"color": C["bg"], "width": 2}}), 1, 1)
+                add(1, type="scatter", x=g, y=[float((d.Low if s == "BUY" else d.High)[pd.Timestamp(t)]) * off for t in g], mode="markers", name=f"{s.title()} signal", marker={"symbol": mark, "size": 11, "color": col, "line": {"color": C["bg"], "width": 2}})
     if cone:
-        x = [d.index[-1], *pd.to_datetime(cone["dates"])]
-        p = res["close"]
-        f.add_trace(go.Scatter(x=x, y=[p, *cone["hi"]], mode="lines", line={"color": C["s4"], "width": 1}, showlegend=False, hoverinfo="skip"), 1, 1)
-        f.add_trace(go.Scatter(x=x, y=[p, *cone["lo"]], mode="lines", line={"color": C["s4"], "width": 1}, fill="tonexty", fillcolor="rgba(210,142,5,0.14)", name="1σ forecast range"), 1, 1)
+        fx, p = [x[-1], *(str(t) for t in cone["dates"])], res["close"]
+        add(1, type="scatter", x=fx, y=[p, *cone["hi"]], mode="lines", line={"color": C["s4"], "width": 1}, showlegend=False, hoverinfo="skip")
+        add(1, type="scatter", x=fx, y=[p, *cone["lo"]], mode="lines", line={"color": C["s4"], "width": 1}, fill="tonexty", fillcolor="rgba(210,142,5,0.14)", name="1σ forecast range")
     if strategy and strategy.get("entry"):
         for k, n, col in (("entry", "Entry", C["s1"]), ("stop", "Stop", C["down"]), ("target", "Target", C["up"])):
             if strategy.get(k):
-                f.add_hline(y=strategy[k], line={"color": col, "width": 2}, row=1, col=1, annotation_text=f"{n} {strategy[k]:,.2f}", annotation_position="bottom right", annotation_font={"size": 11, "color": C["ink"]}, annotation_bgcolor=C["bg"])
-    f.add_trace(go.Bar(x=d.index, y=d.Volume, name="Volume", marker={"color": "#5b6472", "line": {"width": 0}}, showlegend=False), 2, 1)
+                level(strategy[k], 1, col, width=2, text=f"{n} {strategy[k]:,.2f}", right=True, size=11, ink=C["ink"])
+    add(2, type="bar", y=d.Volume.tolist(), name="Volume", marker={"color": "#5b6472", "line": {"width": 0}}, showlegend=False)
     line(ind.rsi, "RSI", C["s1"], 3)
     for y in (30, 70):
-        f.add_hline(y=y, line={"color": C["muted"], "width": 1, "dash": "dot"}, row=3, col=1)
-    f.add_trace(go.Bar(x=d.index, y=ind.macd_hist, name="MACD histogram", marker={"color": np.where(ind.macd_hist >= 0, C["up"], C["down"]).tolist(), "line": {"width": 0}}, showlegend=False), 4, 1)
+        level(y, 3, C["muted"], dash="dot")
+    add(4, type="bar", y=ind.macd_hist.tolist(), name="MACD histogram", marker={"color": np.where(ind.macd_hist >= 0, C["up"], C["down"]).tolist(), "line": {"width": 0}}, showlegend=False)
     line(ind.macd, "MACD", C["s1"], 4)
     line(ind.macd_signal, "MACD signal", C["s2"], 4)
-    allb = pd.bdate_range(d.index[0], d.index[-1])
-    f.update_xaxes(gridcolor=C["grid"], rangeslider_visible=False, rangebreaks=[{"bounds": ["sat", "mon"]}, {"values": [str(x.date()) for x in allb.difference(d.index)]}], showspikes=True, spikemode="across", spikethickness=1, spikecolor=C["muted"], spikedash="dot")
-    f.update_yaxes(gridcolor=C["grid"], zeroline=False, side="right")
-    for i, n in enumerate(("Price", "Volume", "RSI 14", "MACD"), 1):
-        f.update_yaxes(title={"text": n, "font": {"size": 10}}, row=i, col=1, **({} if i == 1 else {"nticks": 4}))
-    f.update_layout(paper_bgcolor=C["bg"], plot_bgcolor=C["bg"], font={"color": C["muted"], "size": 11}, margin={"l": 8, "r": 8, "t": 28, "b": 24}, hovermode="x unified", dragmode="pan", bargap=0.15,
-                    legend={"orientation": "h", "y": 1.0, "yanchor": "bottom", "x": 0}, hoverlabel={"bgcolor": "#1a1e25", "font": {"color": C["ink"]}})
-    import json
-    return json.loads(f.to_json())
+    shut = [str(t.date()) for t in pd.bdate_range(d.index[0], d.index[-1]).difference(d.index)]
+    layout: dict = {"paper_bgcolor": C["bg"], "plot_bgcolor": C["bg"], "font": {"color": C["muted"], "size": 11}, "margin": {"l": 8, "r": 8, "t": 28, "b": 24}, "hovermode": "x unified", "dragmode": "pan", "bargap": 0.15,
+                    "legend": {"orientation": "h", "y": 1.0, "yanchor": "bottom", "x": 0}, "hoverlabel": {"bgcolor": "#1a1e25", "font": {"color": C["ink"]}}, "shapes": shapes, "annotations": notes}
+    gap, top = 0.025, 1.0
+    for i, (n, share) in enumerate((("Price", 0.58), ("Volume", 0.12), ("RSI 14", 0.14), ("MACD", 0.16)), 1):
+        r, h = "" if i == 1 else str(i), share * (1 - 3 * gap)
+        layout[f"xaxis{r}"] = {"type": "date", "anchor": f"y{r}", "domain": [0, 1], "gridcolor": C["grid"], "rangeslider": {"visible": False}, "rangebreaks": [{"bounds": ["sat", "mon"]}, {"values": shut}], "showspikes": True, "spikemode": "across", "spikethickness": 1,
+                               "spikecolor": C["muted"], "spikedash": "dot", **({} if i == 4 else {"matches": "x4", "showticklabels": False})}
+        layout[f"yaxis{r}"] = {"anchor": f"x{r}", "domain": [max(0.0, top - h), top], "gridcolor": C["grid"], "zeroline": False, "side": "right", "automargin": True, "nticks": 8 if i == 1 else 3}
+        if i > 1:
+            notes.append({"xref": f"x{r} domain", "yref": f"y{r} domain", "x": 0, "y": 1, "xanchor": "left", "yanchor": "top", "showarrow": False, "text": n, "font": {"size": 10, "color": C["muted"]}, "bgcolor": C["bg"]})
+        top -= h + gap
+    return {"data": data, "layout": layout}
 
 
 def png(px: pd.DataFrame, title: str, bars: int = 180) -> bytes:

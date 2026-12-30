@@ -13,6 +13,7 @@ import pandas as pd
 from scipy import stats
 
 from .. import market_calendar as mc
+from ..compact import COMPACT
 from ..config import Settings
 from ..db import Database
 from ..util import InsufficientData, TerminalError, iso, utcnow
@@ -112,6 +113,8 @@ class VolatilityEngine:
 
     def _sentiment_link(self, daily: pd.DataFrame, sigma: pd.Series) -> dict:
         """EGARCH volatility of sentiment itself, and how it moves with the security's volatility."""
+        if COMPACT:
+            return {"status": "FULL_VERSION_ONLY"}
         import statsmodels.api as sm
         from arch import arch_model
         from statsmodels.tsa.stattools import grangercausalitytests
@@ -133,7 +136,6 @@ class VolatilityEngine:
 
     def _ml(self, px: pd.DataFrame, r: pd.Series, daily: pd.DataFrame, h: int = 21) -> dict:
         """HAR-style gradient boosting as an independent check on EGARCH, explained with SHAP."""
-        import shap
         from sklearn.ensemble import GradientBoostingRegressor
         from sklearn.model_selection import TimeSeriesSplit
         X = har_features(px, r, daily)
@@ -150,19 +152,24 @@ class VolatilityEngine:
             V.append(np.exp(y.iloc[b].to_numpy()) * A)
         m = mk().fit(Xa, y)
         last = X[ok].iloc[[-1]]
-        sv = np.asarray(shap.TreeExplainer(m).shap_values(last)).ravel()
+        if COMPACT:
+            from ..compact.trees import shap_values
+            sv = shap_values(m, last.to_numpy(float)[0])
+        else:
+            import shap
+            sv = np.asarray(shap.TreeExplainer(m).shap_values(last)).ravel()
         order = np.argsort(-np.abs(sv))
         return {"forecast": float(np.exp(m.predict(last)[0]) * A), "horizon_days": h, "oos": _score(np.concatenate(P), np.concatenate(V)),
                 "drivers": [{"feature": X.columns[i], "value": float(last.iloc[0, i]), "effect_pct": float((np.exp(sv[i]) - 1) * 100)} for i in order]}
 
-    def analyse(self, symbol: str) -> dict:
+    def analyse(self, symbol: str, news: bool = True) -> dict:
         px, issues = self.fund.prices(symbol, "5y")
         r = np.log(px.AdjClose).diff().dropna()
         rp = r.to_numpy() * 100
         A = np.sqrt(self.s.trading_days) / 100
         base = ex.fit(rp)
         try:
-            daily = self.sent.daily_series(symbol)
+            daily = self.sent.daily_series(symbol) if news else pd.DataFrame(columns=["tone", "n", "neg"], index=pd.DatetimeIndex([]))
         except TerminalError as e:
             daily = pd.DataFrame(columns=["tone", "n", "neg"], index=pd.DatetimeIndex([]))
             issues = [*issues, f"Sentiment unavailable: {e.message}"]

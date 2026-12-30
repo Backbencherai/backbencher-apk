@@ -283,3 +283,40 @@ def test_one_event_in_many_papers_is_one_story():
     plain = aggregate(rows, None, now)["score"]
     a = aggregate([r | {"story": i} for r, i in zip(rows, k, strict=True)], None, now)
     assert a["n"] == 34 and a["stories"] == 5 and a["score"] > plain + 0.2 and a["n_effective"] < 6
+
+
+def test_yesterdays_close_in_an_index_stream_is_dropped():
+    """Sensex, 30 Dec 2026: Yahoo sent 81633.41, then the previous close 82181.98, then 81633.41 again."""
+    f, t0 = TickFilter(), utcnow()
+    tick = lambda p, i: Quote("^BSESN", p, t0 + timedelta(seconds=i), t0 + timedelta(seconds=i), "yahoo", "stream", 82181.98)
+    assert f.accept(tick(81633.41, 0))
+    assert f.accept(tick(82181.98, 1)) is None and f.rejected["reset_to_previous_close"] == 1
+    assert f.accept(tick(81633.41, 2)).price == 81633.41
+    assert f.accept(tick(82181.98, 3)) is None
+    assert f.accept(tick(82181.98, 4)) is None
+    assert f.accept(Quote("ITC.NS", 301, t0, t0, "yahoo", "stream", 300)) and f.accept(Quote("ITC.NS", 300, t0 + timedelta(seconds=1), t0 + timedelta(seconds=1), "yahoo", "stream", 300))  # a share can return there
+
+
+def test_previous_close_is_the_session_before_and_never_an_older_one():
+    from datetime import date
+
+    from terminal.data.yahoo import previous_close
+    c = pd.Series([1230.4, 1221.0, 1220.7], pd.DatetimeIndex(["2026-12-28", "2026-12-29", "2026-12-30"]))
+    assert previous_close("RELIANCE.NS", c, date(2026, 12, 30)) == 1221.0
+    assert previous_close("RELIANCE.NS", c.drop(c.index[1]), date(2026, 12, 30)) is None  # yesterday's bar is missing
+    assert previous_close("RELIANCE.NS", c[:0], date(2026, 12, 30)) is None
+
+
+def test_indian_calendar_covers_2027():
+    """The library stops at 31 December 2026. Dates are from NSE circular NSE/CMTR/78111."""
+    from datetime import date
+    assert mc.india_holidays_known_until() >= date(2027, 12, 31)
+    c = mc.IndiaCalendar(end="2027-12-31")
+    days = {str(d.date()) for d in c.sessions if d.year == 2027}
+    assert not days & set(mc.NSE_HOLIDAYS[2027]) and all(pd.Timestamp(d).weekday() < 5 for d in mc.NSE_HOLIDAYS[2027])
+    assert len(days) == 261 - 10 and {"2027-01-01", "2027-03-23", "2027-11-01"} <= days
+    old = mc.IndiaCalendar(start="2024-01-01", end="2026-12-31").sessions
+    assert old.equals(mc.xc.get_calendar("XBOM", start="2024-01-01", end="2026-12-31").sessions)
+    after = mc.sessions_after("RELIANCE.NS", date(2026, 12, 30), 21)
+    assert len(after) == 21 and str(after[1]) == "2027-01-01" and date(2027, 1, 26) not in after
+    assert mc.session_state("RELIANCE.NS", datetime(2027, 1, 4, 5, 0, tzinfo=UTC))["open"]

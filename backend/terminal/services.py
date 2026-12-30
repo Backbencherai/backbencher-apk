@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import logging
+import shutil
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import date
+from datetime import date, timedelta
+from pathlib import Path
 
-from .auth import Auth
+from .auth import Auth, SharedPassword
+from .compact import COMPACT
 from .config import Settings
 from .data.provider import MarketDataProvider
 from .db import Database
@@ -29,6 +32,7 @@ from .streaming import Hub
 from .util import DataUnavailable, InvalidInput, TerminalError, TTLCache, iso, parse_iso, utcnow
 
 log = logging.getLogger(__name__)
+SEED_DB = Path(__file__).parent / "seed" / "reference.sqlite"  # NSE lists shipped in the Vercel bundle
 
 
 def make_provider(s: Settings) -> MarketDataProvider:
@@ -45,9 +49,12 @@ class Services:
         self.s = s
         self.p = provider or make_provider(s)
         # Simulated data gets its own database, so it can never mix with real records.
-        self.db = Database(s.data_dir / ("simulated.db" if self.p.simulated else "terminal.db"))
+        path = s.data_dir / ("simulated.db" if self.p.simulated else "terminal.db")
+        if COMPACT and not self.p.simulated and SEED_DB.exists() and not path.exists():
+            shutil.copyfile(SEED_DB, path)
+        self.db = Database(path)
         ref.seed_equities(self.db)
-        self.auth = Auth(self.db, s)
+        self.auth = SharedPassword(s) if COMPACT else Auth(self.db, s)
         self.master = SecurityMaster(self.db, self.p)
         if self.p.simulated:
             self.p.names = {c.nse: c.name for c in self.master.companies.values()}
@@ -63,7 +70,7 @@ class Services:
         self.news = NewsEngine(self.db, self.p, self.master, self.nlp, s, self.fund.info)
         self.sent = SentimentEngine(self.db, self.news, self.nlp)
         self.vol = VolatilityEngine(self.db, s, self.sent, self.fund)
-        self.port = PortfolioEngine(s, self.fund.prices, self.volatility, self.fund.to_base)
+        self.port = PortfolioEngine(s, self.fund.prices, lambda x: self.volatility(x, quick=True), self.fund.to_base)
         self.rec = RecommendationEngine(self.db, s, self.fundamentals, self.technicals, self.volatility, self.sentiment, lambda x: self.fund.prices(x), self.port.expected_volatility, self.p.simulated, self.fund.to_base)
         self.hub = Hub(self.p, s)
 
@@ -108,28 +115,43 @@ class Services:
 
     def feed(self, sym: str) -> dict:
         f = self.news.feed(sym)
-        self.start_backfill(sym)
+        if not COMPACT:
+            self.start_backfill(sym)
         return f
 
-    def sentiment(self, sym: str) -> dict:
+    def _pending(self, sym: str, quick: bool) -> bool:
+        """Compact hosting: older news is not in yet, and the caller would rather have this month's answer now."""
+        return COMPACT and quick and self.s.google_news and not self.cache._peek(("backfill", sym))[0]
+
+    def sentiment(self, sym: str, quick: bool = False) -> dict:
         def go():
             self.news.refresh(sym)
             return self.sent.analyse(sym)
+        if self._pending(sym, quick):
+            return self._run(("sent-quick", sym), 90, go) | {"history_pending": True}
         self.start_backfill(sym)
         return self._run(("sent", sym), 90, go)
 
-    def volatility(self, sym: str) -> dict:
+    def volatility(self, sym: str, quick: bool = False) -> dict:
         def go():
             try:
                 self.news.refresh(sym)
             except TerminalError as e:
                 log.info("news refresh failed for %s: %s", sym, e)
             return self.vol.analyse(sym)
+        if self._pending(sym, quick):
+            return self._run(("vol-quick", sym), 1800, lambda: self.vol.analyse(sym, news=False)) | {"history_pending": True}
         self.start_backfill(sym)
         return self._run(("vol", sym), 1800, go)
 
     def start_backfill(self, sym: str) -> None:
-        """Fetch older headlines once a day per symbol, off the request path."""
+        """Fetch older headlines once a day per symbol, off the request path.
+
+        Compact hosts freeze between requests, so there the caller waits for it instead."""
+        if COMPACT:
+            if self.s.google_news:
+                self.cache.get(("backfill", sym), 6 * 3600, lambda: self._backfill_now(sym))
+            return
         if not self.s.google_news or self._backfilled.get(sym) == utcnow().date():
             return
         self._backfilled[sym] = utcnow().date()
@@ -145,6 +167,15 @@ class Services:
                 self.cache.forget(("sent", sym)); self.cache.forget(("vol", sym))
                 self.on_event(sym, {"backfilled": max(n, 1), "new": 0})
         self.bg.submit(go)
+
+    def _backfill_now(self, sym: str) -> bool:
+        try:
+            self.news.backfill(sym)
+            self.sent.score_backlog(sym)
+        except TerminalError as e:
+            log.info("backfill failed for %s: %s", sym, e)
+            return False
+        return True
 
     def warm(self) -> None:
         """Load the language models before the first analyst needs them."""
@@ -163,10 +194,41 @@ class Services:
             except TerminalError as e:
                 log.warning("%s", e.message)
         try:
-            if got := ref.fetch_bhavcopy(self.db, last_completed_session("RELIANCE.NS")):
-                log.info("loaded the F&O bhavcopy: %s", got)
+            # The latest file appears some hours after the close. Until then the newest earlier one is used.
+            for back in range(6):
+                if got := ref.fetch_bhavcopy(self.db, last_completed_session("RELIANCE.NS", utcnow() - timedelta(days=back))):
+                    log.info("loaded the F&O bhavcopy: %s", got)
+                    break
         except (TerminalError, ValueError) as e:
             log.warning("F&O bhavcopy not loaded: %s", e)
+
+    # ---- live prices for browsers that hold their own stream ------------------------------------------------
+    def quotes(self, syms: list[str]) -> list[dict]:
+        """Latest price and session of each symbol. One that cannot be fetched is left out, never guessed."""
+        def one(x: str) -> dict | None:
+            try:
+                return self.hub.describe(self.cache.get(("spot", x), 5, lambda: self.p.quote(x)))
+            except TerminalError as e:
+                log.info("quote %s: %s", x, e)
+                return None
+        with ThreadPoolExecutor(8) as ex:
+            return [q for q in ex.map(one, syms) if q]
+
+    def market(self, syms: list[str]) -> list[dict]:
+        """Home screen: a quote and the latest session's path for each symbol."""
+        def path(x: str) -> list[float]:
+            try:
+                return self.cache.get(("path", x), 120, lambda: self.p.history(x, "1d", "5m").Close.dropna().round(4).tolist())
+            except TerminalError:
+                return []
+        with ThreadPoolExecutor(8) as ex:
+            paths = ex.map(path, syms)
+            q = {d["symbol"]: d for d in self.quotes(syms)}
+            out = []
+            for x, p in zip(syms, paths, strict=True):
+                c = self.master.company(x)
+                out.append({"symbol": x, "name": c.name if c else x, "quote": q.get(x), "path": p})
+            return out
 
     # ---- instruments ---------------------------------------------------------------------------------------
     def spot(self, sym: str) -> float | None:
@@ -242,8 +304,13 @@ class Services:
 
     # ---- positions and recommendations --------------------------------------------------------------------
     def positions(self, uid: int) -> list[dict]:
+        return self.value(self.db.all("SELECT symbol, quantity, avg_price FROM positions WHERE user_id=? ORDER BY symbol", (uid,)))
+
+    def value(self, rows: list[dict]) -> list[dict]:
         out = []
-        for r in self.db.all("SELECT symbol, quantity, avg_price FROM positions WHERE user_id=? ORDER BY symbol", (uid,)):
+        with ThreadPoolExecutor(6) as ex:
+            list(ex.map(self.spot, [r["symbol"] for r in rows]))  # fills the price cache in parallel
+        for r in rows:
             px = self.spot(r["symbol"])
             try:
                 k = self.fund.to_base(r["symbol"])
@@ -253,8 +320,8 @@ class Services:
             out.append(r | {"price": px, "value": px * k * r["quantity"] if ok else None, "pnl": (px - r["avg_price"]) * k * r["quantity"] if ok else None})
         return out
 
-    def recommend(self, sym: str, equity: float, horizon: str, user: dict) -> dict:
-        pos = self.positions(user["id"])
+    def recommend(self, sym: str, equity: float, horizon: str, user: dict, own: list[dict] | None = None) -> dict:
+        pos = self.positions(user["id"]) if own is None else self.value(own)
         if bad := [p["symbol"] for p in pos if p["value"] is None]:
             raise DataUnavailable(f"No price or exchange rate for your holding {bad[0]}, so portfolio risk cannot be measured")
         r = self.rec.recommend(sym, equity, horizon, {p["symbol"]: p["value"] for p in pos}, user["username"])
@@ -263,10 +330,10 @@ class Services:
         self.cache._put(("lastrec", user["id"], sym), 3600, True, r)
         return r
 
-    def chart(self, sym: str, bars: int, overlays: tuple[str, ...], uid: int, strategy: bool) -> dict:
+    def chart(self, sym: str, bars: int, overlays: tuple[str, ...], uid: int, strategy: bool, drawn: dict | None = None) -> dict:
         px, _ = self.fund.prices(sym)
-        rec = None
-        if strategy:
+        rec = drawn
+        if strategy and not COMPACT:
             ok, rec = self.cache._peek(("lastrec", uid, sym))
             rec = rec if ok else None
         return ta_.figure(px, self.technicals(sym), bars, overlays, (rec or {}).get("strategy"), (rec or {}).get("cone"))

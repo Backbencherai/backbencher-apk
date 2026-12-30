@@ -6,6 +6,7 @@ from functools import lru_cache
 
 import exchange_calendars as xc
 import pandas as pd
+from exchange_calendars.exchange_calendar_xbom import XBOMExchangeCalendar
 
 from .util import utcnow
 
@@ -29,9 +30,27 @@ def calendar_code(symbol: str) -> str | None:
     return "XNYS"
 
 
+# exchange_calendars stops at the end of 2026 for India. These weekday closures are from NSE circular NSE/CMTR/78111 of
+# 22 December 2026: https://nsearchives.nseindia.com/content/circulars/CMTR78111.pdf
+# Add each new year here when the NSE publishes it in December. 29 October also has a Muhurat session, which is not modelled.
+NSE_HOLIDAYS = {2027: ("2027-01-26", "2027-03-10", "2027-03-22", "2027-03-26", "2027-04-14", "2027-04-15", "2027-04-19", "2027-05-17", "2027-06-16", "2027-10-29")}
+
+
+class IndiaCalendar(XBOMExchangeCalendar):
+    @classmethod
+    def precomputed_holidays(cls):
+        known = pd.DatetimeIndex(super().precomputed_holidays())
+        new = [d for y, days in NSE_HOLIDAYS.items() if y > known.max().year for d in days]
+        return known.append(pd.DatetimeIndex(new)) if new else known
+
+
 @lru_cache(maxsize=32)
 def _cal(code: str):
-    return xc.get_calendar(code)
+    return IndiaCalendar() if code == "XBOM" else xc.get_calendar(code)
+
+
+def india_holidays_known_until() -> date:
+    return IndiaCalendar.bound_max().date()
 
 
 def session_state(symbol: str, now: datetime | None = None) -> dict:
@@ -56,6 +75,16 @@ def last_completed_session(symbol: str, now: datetime | None = None, settle_min:
     c = _cal(code)
     close = c.previous_close(pd.Timestamp(now - timedelta(minutes=settle_min)).tz_convert("UTC").floor("min"))
     return c.minute_to_session(close, direction="previous").date()
+
+
+def previous_session(symbol: str, d: date) -> date | None:
+    """The exchange's session before `d`. None when we have no calendar for the symbol."""
+    code = calendar_code(symbol)
+    if code is None:
+        return None
+    s = _cal(code).sessions
+    s = s[s < pd.Timestamp(d)]
+    return s[-1].date() if len(s) else None
 
 
 def sessions_after(symbol: str, d: date, n: int) -> list[date]:

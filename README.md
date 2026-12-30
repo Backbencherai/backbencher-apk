@@ -46,6 +46,22 @@ The terminal checks NSE every hour for the F&O file and every week for the compa
 
 Analysts use every engine. Trainers also upload workbooks, load reference files and train models. Administrators approve models, but not ones they trained themselves.
 
+## Put it on Vercel
+
+`scripts/vercel_bundle.sh` writes `backbencher-terminal-vercel.zip`, a folder Vercel can build as it is. Drop it on
+https://vercel.com/drop, or unzip it and run `npx vercel --prod`. Set `TERMINAL_PASSWORD` in the project's environment
+variables, or anyone with the address can use it.
+
+It is the same engines on the same live data, in a compact mode (`TERMINAL_COMPACT`) that swaps the largest libraries for
+small equivalents, tested against the originals in `backend/tests/test_compact.py`. It leaves out everything that needs
+permanent storage: training on workbooks, accounts, the audit log, forecast records, bond sheets and the QuantStats report.
+`deploy/vercel/uv.lock` pins its packages.
+
+### Once a year
+
+Add the new NSE holidays to `NSE_HOLIDAYS` in `backend/terminal/market_calendar.py` when the exchange publishes them in
+December. The System page shows how far the calendar reaches.
+
 ## The engines
 
 | Engine | What it does | Code |

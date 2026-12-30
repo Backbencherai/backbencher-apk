@@ -3,6 +3,7 @@
 Integrity rules:
 * a quote is LIVE only if the exchange timestamp is recent; receipt time is not enough,
 * out-of-order ticks are dropped, and a tick that jumps more than 20% is held until a second tick confirms it,
+* an index that falls back to exactly yesterday's close is a Yahoo fault and is dropped,
 * if the socket is silent while the market is open, REST polling takes over and the transport field says so,
 * each client holds only the newest quote per symbol, so a slow browser cannot grow server memory."""
 from __future__ import annotations
@@ -14,7 +15,7 @@ from collections import Counter
 from datetime import datetime
 
 from .config import Settings
-from .data.provider import MarketDataProvider, Quote
+from .data.provider import MarketDataProvider, Quote, is_reset
 from .market_calendar import session_state
 from .util import TerminalError, utcnow
 
@@ -40,6 +41,9 @@ class TickFilter:
         if old:
             if q.exchange_time < old.exchange_time:
                 self.rejected["out_of_order"] += 1
+                return None
+            if old.previous_close and is_reset(q.symbol, q.price, old.previous_close, old.price):
+                self.rejected["reset_to_previous_close"] += 1
                 return None
             if abs(q.price / old.price - 1) > self.MAX_JUMP:
                 h = self.held.get(q.symbol)

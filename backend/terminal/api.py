@@ -5,7 +5,9 @@ import inspect
 import json
 import logging
 import re
+import threading
 from contextlib import asynccontextmanager
+from datetime import date
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
@@ -29,13 +31,15 @@ from pydantic import BaseModel, Field, field_validator
 
 from . import __version__
 from .auth import Auth
+from .compact import COMPACT
 from .config import Settings, get_settings
 from .engines import derivatives as dv
 from .engines import technicals as ta_
 from .instruments import reference as ref
+from .market_calendar import india_holidays_known_until
 from .services import Services
 from .streaming import Client
-from .util import MPL_LOCK, InvalidInput, TerminalError, clean
+from .util import MPL_LOCK, InvalidInput, NotPermitted, TerminalError, clean
 
 log = logging.getLogger(__name__)
 COOKIE = "bb_session"
@@ -86,18 +90,38 @@ class Position(BaseModel):
     _s = field_validator("symbol")(lambda v: sym(v))
 
 
+def holdings(v: list[Position] | None) -> list[Position] | None:
+    if v and len({p.symbol for p in v}) != len(v):
+        raise ValueError("each security may appear once")
+    return v
+
+
 class PortfolioReq(BaseModel):
     symbols: list[str] = Field(min_length=2, max_length=25)
     capital: float = Field(gt=0, le=1e13, allow_inf_nan=False)
     basis: Literal["preferred", "normal", "with_sentiment"] = "preferred"
     max_weight: float = Field(0.4, gt=0, le=1)
     use_positions: bool = False
+    positions: list[Position] | None = Field(None, max_length=60)  # compact hosting: holdings stay in the browser
+    _p = field_validator("positions")(holdings)
     _s = field_validator("symbols")(lambda v: [sym(x) for x in v])
 
 
 class RecReq(BaseModel):
     capital: float = Field(gt=0, le=1e13, allow_inf_nan=False)
     horizon: Literal["auto", "short", "long"] = "auto"
+    positions: list[Position] | None = Field(None, max_length=60)
+    _p = field_validator("positions")(holdings)
+
+
+class Drawing(BaseModel):
+    """A recommendation to draw on the chart, sent back by the browser in compact hosting."""
+    entry: float | None = Field(None, gt=0, allow_inf_nan=False)
+    stop: float | None = Field(None, gt=0, allow_inf_nan=False)
+    target: float | None = Field(None, gt=0, allow_inf_nan=False)
+    dates: list[date] = Field([], max_length=130)
+    hi: list[float] = Field([], max_length=130)
+    lo: list[float] = Field([], max_length=130)
 
 
 class Leg(BaseModel):
@@ -141,6 +165,15 @@ def create_app(settings: Settings | None = None, provider=None) -> FastAPI:
     s = settings or get_settings()
     sv = Services(s, provider)
 
+    started = threading.Event()
+
+    def first_request() -> None:
+        """Compact hosts import the app while building and freeze it between requests, so there are no background loops."""
+        if not started.is_set():
+            started.set()
+            sv.bg.submit(sv.warm)
+            sv.bg.submit(sv.update_reference)
+
     async def news_loop() -> None:
         while True:
             await asyncio.sleep(s.news_refresh_s)
@@ -170,6 +203,9 @@ def create_app(settings: Settings | None = None, provider=None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
+        if COMPACT:
+            yield
+            return
         loop = asyncio.get_running_loop()
         sv.on_event = lambda x, p: loop.call_soon_threadsafe(sv.hub.publish_news, x, p)
         sv.hub.start()
@@ -186,11 +222,18 @@ def create_app(settings: Settings | None = None, provider=None) -> FastAPI:
     app.state.services = sv
     app.router.route_class = CleanRoute
 
+    def server_only() -> None:
+        if COMPACT:
+            raise NotPermitted("This needs the full server version")
+    Full = Depends(server_only)
+
     def origin_ok(origin: str | None, host: str | None) -> bool:
         return origin is None or urlsplit(origin).netloc == host or origin in [o.strip() for o in s.allowed_origins.split(",") if o.strip()]
 
     @app.middleware("http")
     async def guard(req: Request, call_next):
+        if COMPACT:
+            first_request()
         if req.method not in ("GET", "HEAD") and not origin_ok(req.headers.get("origin"), req.headers.get("host")):
             return Json({"error": {"code": "bad_origin", "message": "Cross-site request refused"}}, 403)
         r = await call_next(req)
@@ -233,7 +276,7 @@ def create_app(settings: Settings | None = None, provider=None) -> FastAPI:
     @app.get("/api/health")
     def health():
         sv.db.one("SELECT 1")
-        return {"ok": True, "version": __version__}
+        return {"ok": True, "version": __version__, "hosted": COMPACT}
 
     @app.post("/api/login")
     def login(b: Login, res: Response):
@@ -249,13 +292,13 @@ def create_app(settings: Settings | None = None, provider=None) -> FastAPI:
 
     @app.get("/api/me")
     def me(u: User):
-        return u | {"simulated": sv.p.simulated}
+        return u | {"simulated": sv.p.simulated, "hosted": COMPACT, "password": bool(COMPACT and s.password)}
 
     @app.get("/api/status")
     def status(u: User):
         f = sv.db.one("SELECT MAX(trade_date) d, COUNT(*) n FROM contracts")
         b = sv.db.one("SELECT MAX(price_date) d, COUNT(*) n FROM bonds")
-        return {"feed": sv.hub.status(), "models": sv.nlp.status(), "instruments": len(sv.master.companies), "derivatives": f, "bonds": b, "version": __version__}
+        return {"feed": sv.hub.status(), "models": sv.nlp.status(), "instruments": len(sv.master.companies), "holidays_known_until": str(india_holidays_known_until()), "derivatives": f, "bonds": b, "version": __version__}
 
     # ---- command bar and instruments ----------------------------------------------------------------------
     @app.get("/api/search")
@@ -265,6 +308,20 @@ def create_app(settings: Settings | None = None, provider=None) -> FastAPI:
     @app.get("/api/instrument/{symbol}")
     def instrument(symbol: Sym, u: User):
         return sv.instrument(symbol)
+
+    def many(symbols: Annotated[str, Query(max_length=1500)]) -> list[str]:
+        out = list(dict.fromkeys(sym(x) for x in symbols.split(",") if x.strip()))
+        if not 1 <= len(out) <= 40:
+            raise InvalidInput("Give between 1 and 40 symbols")
+        return out
+
+    @app.get("/api/quotes")
+    def quotes(u: User, symbols: Annotated[list[str], Depends(many)]):
+        return sv.quotes(symbols)
+
+    @app.get("/api/market")
+    def market(u: User, symbols: Annotated[list[str], Depends(many)]):
+        return sv.market(symbols)
 
     @app.get("/api/history/{symbol}")
     def history(symbol: Sym, u: User, period: Literal["1d", "5d", "1mo", "6mo", "1y", "5y", "10y", "max"] = "1y"):
@@ -278,27 +335,34 @@ def create_app(settings: Settings | None = None, provider=None) -> FastAPI:
         return sv.feed(symbol)
 
     @app.get("/api/sentiment/{symbol}")
-    def sentiment(symbol: Sym, u: User):
-        return sv.sentiment(symbol)
+    def sentiment(symbol: Sym, u: User, history: bool = False):
+        return sv.sentiment(symbol, quick=not history)
 
     @app.get("/api/fundamentals/{symbol}")
     def fundamentals(symbol: Sym, u: User):
         return sv.fundamentals(symbol)
 
     @app.get("/api/volatility/{symbol}")
-    def volatility(symbol: Sym, u: User):
-        return sv.volatility(symbol)
+    def volatility(symbol: Sym, u: User, history: bool = False):
+        return sv.volatility(symbol, quick=not history)
 
     @app.get("/api/scorecard")
     def scorecard(u: User, symbol: str | None = None):
         return sv.vol.scorecard(sym(symbol) if symbol else None)
 
     @app.get("/api/technicals/{symbol}")
-    def technicals(symbol: Sym, u: User, bars: Annotated[int, Query(ge=40, le=1250)] = 252, overlays: Annotated[str, Query(max_length=100)] = "sma50,sma200,bands,levels,signals", strategy: bool = True):
+    def technicals(symbol: Sym, u: User, bars: Annotated[int, Query(ge=40, le=1250)] = 252, overlays: Annotated[str, Query(max_length=100)] = "sma50,sma200,bands,levels,signals", strategy: bool = True, drawing: Annotated[str | None, Query(max_length=6000)] = None):
         ov = tuple(o for o in overlays.split(",") if o in ("ema20", "sma50", "sma200", "bands", "levels", "signals"))
-        return sv.technicals(symbol) | {"figure": sv.chart(symbol, bars, ov, u["id"], strategy)}
+        drawn = None
+        if COMPACT and drawing:
+            try:
+                d = Drawing.model_validate_json(drawing)
+            except ValueError as e:
+                raise InvalidInput("The drawing is not valid") from e
+            drawn = {"strategy": {"entry": d.entry, "stop": d.stop, "target": d.target}, "cone": {"dates": d.dates, "hi": d.hi, "lo": d.lo} if d.dates and len(d.dates) == len(d.hi) == len(d.lo) else None}
+        return sv.technicals(symbol) | {"figure": sv.chart(symbol, bars, ov, u["id"], strategy, drawn)}
 
-    @app.get("/api/technicals/{symbol}/chart.png")
+    @app.get("/api/technicals/{symbol}/chart.png", dependencies=[Full])
     def chart_png(symbol: Sym, u: User):
         with sv.heavy(), MPL_LOCK:
             return Response(sv.cache.get(("png", symbol), 600, lambda: ta_.png(sv.fund.prices(symbol)[0], f"{symbol}{'  SIMULATED DATA' if sv.p.simulated else ''}")), media_type="image/png")
@@ -311,11 +375,15 @@ def create_app(settings: Settings | None = None, provider=None) -> FastAPI:
     def option_price(b: OptionReq, u: User):
         return dv.option_price(b.spot, b.strike, b.days, s.risk_free_rate if b.rate is None else b.rate, b.vol, b.kind)
 
-    @app.get("/api/positions")
+    @app.post("/api/positions/value")
+    def value_positions(b: Annotated[list[Position], Field(max_length=60)], u: User):
+        return sv.value([p.model_dump() for p in b])
+
+    @app.get("/api/positions", dependencies=[Full])
     def positions(u: User):
         return sv.positions(u["id"])
 
-    @app.put("/api/positions")
+    @app.put("/api/positions", dependencies=[Full])
     def put_positions(b: list[Position], u: User):
         if len(b) > 200 or len({p.symbol for p in b}) != len(b):
             raise InvalidInput("Each security may appear once, up to 200 in total")
@@ -329,10 +397,10 @@ def create_app(settings: Settings | None = None, provider=None) -> FastAPI:
     def portfolio(b: PortfolioReq, u: User):
         cur = None
         if b.use_positions:
-            cur = {p["symbol"]: p["value"] for p in sv.positions(u["id"]) if p["value"] and p["value"] > 0}
+            cur = {p["symbol"]: p["value"] for p in (sv.value([x.model_dump() for x in b.positions or []]) if COMPACT else sv.positions(u["id"])) if p["value"] and p["value"] > 0}
         return sv._run(("port", tuple(b.symbols), b.capital, b.basis, b.max_weight, tuple(sorted((cur or {}).items()))), 900, lambda: sv.port.analyse(b.symbols, b.capital, b.basis, b.max_weight, cur)) | {"simulated": sv.p.simulated}
 
-    @app.get("/api/portfolio/report")
+    @app.get("/api/portfolio/report", dependencies=[Full])
     def report(u: User, symbols: Annotated[str, Query(max_length=1000)], weights: Annotated[str, Query(max_length=1000)]):
         ss = [sym(x) for x in symbols.split(",")]
         try:
@@ -347,9 +415,9 @@ def create_app(settings: Settings | None = None, provider=None) -> FastAPI:
 
     @app.post("/api/recommend/{symbol}")
     def recommend(symbol: Sym, b: RecReq, u: User):
-        return sv.recommend(symbol, b.capital, b.horizon, u)
+        return sv.recommend(symbol, b.capital, b.horizon, u, [p.model_dump() for p in b.positions or []] if COMPACT else None)
 
-    @app.get("/api/recommendations")
+    @app.get("/api/recommendations", dependencies=[Full])
     def recommendations(u: User):
         return [r | {"payload": json.loads(r["payload"])} for r in sv.db.all("SELECT * FROM recommendations WHERE simulated=? ORDER BY id DESC LIMIT 50", (int(sv.p.simulated),))]
 
@@ -359,7 +427,7 @@ def create_app(settings: Settings | None = None, provider=None) -> FastAPI:
         data = await read_limited(file, 15_000_000)
         return await asyncio.to_thread(sv.training.upload, data, file.filename or "upload.xlsx", u["username"])
 
-    @app.get("/api/training")
+    @app.get("/api/training", dependencies=[Full])
     def training(u: User):
         from .market_calendar import session_state
         return {"uploads": sv.training.uploads(), "models": sv.training.models(), "market_open": session_state("X.NS")["open"], "second_approver": s.require_second_approver}
@@ -404,7 +472,7 @@ def create_app(settings: Settings | None = None, provider=None) -> FastAPI:
     # ---- live stream --------------------------------------------------------------------------------------
     @app.websocket("/ws")
     async def ws(sock: WebSocket):
-        if not origin_ok(sock.headers.get("origin"), sock.headers.get("host")):
+        if COMPACT or not origin_ok(sock.headers.get("origin"), sock.headers.get("host")):
             return await sock.close(4403)
         token = sock.cookies.get(COOKIE)
         try:
@@ -469,6 +537,10 @@ def create_app(settings: Settings | None = None, provider=None) -> FastAPI:
 
     if s.static_dir and (s.static_dir / "index.html").exists():
         app.mount("/assets", StaticFiles(directory=s.static_dir / "assets"), name="assets")
+
+        @app.get("/icon.svg", include_in_schema=False)
+        def icon():
+            return FileResponse(s.static_dir / "icon.svg")
 
         @app.get("/{path:path}", include_in_schema=False)
         def index(path: str):

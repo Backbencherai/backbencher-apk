@@ -7,9 +7,12 @@ import threading
 import time
 from contextlib import contextmanager
 from functools import cached_property
+from pathlib import Path
 
 import numpy as np
 
+from .. import compact
+from ..compact import COMPACT
 from ..config import Settings
 
 log = logging.getLogger(__name__)
@@ -52,6 +55,9 @@ class NLP:
         def load():
             if not self.s.enable_transformers:
                 raise RuntimeError("Transformers are switched off in config")
+            if COMPACT:
+                from ..compact.language import FinBert
+                return FinBert()
             from transformers import AutoModelForSequenceClassification, AutoTokenizer
             kw = {"revision": self.s.finbert_revision} if self.s.finbert_revision else {}
             tok = AutoTokenizer.from_pretrained(self.s.finbert_model, **kw)
@@ -67,12 +73,18 @@ class NLP:
         def load():
             if not self.s.enable_transformers:
                 raise RuntimeError("Transformers are switched off in config")
+            if COMPACT:
+                from ..compact.language import MiniLm
+                return MiniLm()
             from sentence_transformers import SentenceTransformer
             return SentenceTransformer(self.s.embedding_model, revision=self.s.embedding_revision, device="cpu")
         return self._get("sentence_transformer", load)
 
     @property
     def spacy(self):
+        if COMPACT:  # headlines are still matched by company name; only the list of people and places is missing
+            return None
+
         def load():
             import spacy
             return spacy.load("en_core_web_sm", disable=["lemmatizer", "tagger", "parser", "attribute_ruler"])
@@ -86,6 +98,8 @@ class NLP:
     @cached_property
     def stopwords(self) -> frozenset[str]:
         def load():
+            if COMPACT:
+                return frozenset((Path(compact.__file__).parent / "stopwords.txt").read_text(encoding="utf-8").split())
             import nltk
             from nltk.corpus import stopwords
             d = str((self.s.data_dir / "nltk_data").resolve())  # filled by `terminal fetch-models`
@@ -104,18 +118,23 @@ class NLP:
         fb = self.finbert
         if fb is None:
             return None
-        import torch
-        tok, mdl, lab = fb
         order = sorted(range(len(texts)), key=lambda i: len(texts[i]))  # similar lengths together means less padding
         texts, out = [texts[i] for i in order], []
         for i in range(0, len(texts), 16):
             while background and self._waiting:
                 time.sleep(0.05)
-            with self._lock, torch.inference_mode():
-                p = torch.softmax(mdl(**tok(texts[i:i + 16], padding=True, truncation=True, max_length=256, return_tensors="pt")).logits, -1).numpy()
-            out += [{"positive": float(r[lab["positive"]]), "negative": float(r[lab["negative"]]), "neutral": float(r[lab["neutral"]])} for r in p]
+            with self._lock:
+                out += fb.probabilities(texts[i:i + 16]) if COMPACT else self._torch(fb, texts[i:i + 16])
         back = dict(zip(order, out, strict=True))
         return [back[i] for i in range(len(out))]
+
+    @staticmethod
+    def _torch(fb: tuple, texts: list[str]) -> list[dict]:
+        import torch
+        tok, mdl, lab = fb
+        with torch.inference_mode():
+            p = torch.softmax(mdl(**tok(texts, padding=True, truncation=True, max_length=256, return_tensors="pt")).logits, -1).numpy()
+        return [{k: float(r[lab[k]]) for k in ("positive", "negative", "neutral")} for r in p]
 
     def lm_score(self, text: str, names: tuple[str, ...] = ()) -> tuple[float, int]:
         """Loughran-McDonald polarity and the number of dictionary hits behind it.
@@ -150,4 +169,4 @@ class NLP:
 
     def status(self) -> dict:
         return {k: ("not loaded yet" if k not in self._m else "ready" if self._m[k] is not None else f"unavailable: {self.errors.get(k)}")
-                for k in ("finbert", "sentence_transformer", "spacy", "nltk_stopwords")}
+                for k in ("finbert", "sentence_transformer", *(() if COMPACT else ("spacy",)), "nltk_stopwords")}

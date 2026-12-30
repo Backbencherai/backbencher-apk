@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { enc, useApi } from "../api";
+import { drawings, mode } from "../mode";
 import { Diverge, Load, Plot, Status, Table, Tile, n, pct, sg, tone, words } from "../ui";
 
 const OV: [string, string][] = [["ema20", "EMA 20"], ["sma50", "SMA 50"], ["sma200", "SMA 200"], ["bands", "Bollinger"], ["levels", "Support / resistance"], ["signals", "Signals"]];
@@ -8,7 +9,7 @@ export function Technicals({ symbol, tick }: { symbol: string; tick: number }) {
   const [bars, setBars] = useState(126);
   const [ov, setOv] = useState(["sma50", "sma200", "levels", "signals"]);
   const [view, setView] = useState<"chart" | "signals">("chart");
-  const q = useApi(`/technicals/${enc(symbol)}?bars=${bars}&overlays=${ov.join(",")}`, [tick]);
+  const q = useApi(`/technicals/${enc(symbol)}?bars=${bars}&overlays=${ov.join(",")}${drawings.has(symbol) ? `&drawing=${enc(drawings.get(symbol)!)}` : ""}`, [tick]);
   return <Load q={q} what="chart">{(d) => {
     const b = d.backtest, i = d.indicators;
     return <div className="col">
@@ -17,7 +18,7 @@ export function Technicals({ symbol, tick }: { symbol: string; tick: number }) {
         <span className="seg">{([["chart", "Chart"], ["signals", "Signals"]] as const).map(([k, l]) => <button key={k} aria-pressed={view === k} onClick={() => setView(k)}>{l}</button>)}</span>
         {view === "chart" && <><span className="seg">{[[63, "3M"], [126, "6M"], [252, "1Y"], [756, "3Y"]].map(([k, l]) => <button key={k} aria-pressed={bars === k} onClick={() => setBars(k as number)}>{l}</button>)}</span>
           <details className="menu"><summary>Overlays</summary><div>{OV.map(([k, l]) => <label key={k}><input type="checkbox" checked={ov.includes(k)} onChange={() => setOv(ov.includes(k) ? ov.filter((x) => x !== k) : [...ov, k])} />{l}</label>)}</div></details>
-          <a className="btn" href={`/api/technicals/${enc(symbol)}/chart.png`} target="_blank" rel="noreferrer">PNG</a></>}
+          {!mode.hosted && <a className="btn" href={`/api/technicals/${enc(symbol)}/chart.png`} target="_blank" rel="noreferrer">PNG</a>}</>}
         <span className="muted end">Close of {d.as_of}{d.model === "trained" && " · firm-trained weights"}</span>
       </div>
       {d.data_issues.length > 0 && <div className="note">{d.data_issues.join(". ")}</div>}

@@ -32,7 +32,7 @@ def bucket_of(age_days: float) -> str:
 def stories(rows: list[dict], vec: np.ndarray, days: float = 4, same: float = 0.62) -> list[int]:
     """Group headlines about one event: close in meaning to the story's first headline and within a few days of its latest."""
     out, lead = [0] * len(rows), []
-    for i in sorted(range(len(rows)), key=lambda k: rows[k]["published_at"]):
+    for i in sorted(range(len(rows)), key=lambda k: (rows[k]["published_at"], rows[k].get("title", ""))):
         t = parse_iso(rows[i]["published_at"])
         near = [(float(vec[i] @ vec[s["i"]]), k) for k, s in enumerate(lead) if rows[s["i"]]["scope"] == rows[i]["scope"] and t - s["last"] <= timedelta(days=days)]
         best = max(near, default=(0.0, -1))

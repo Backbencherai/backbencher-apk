@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { type Any, ApiError, api, useApi } from "../api";
+import { mode } from "../mode";
 import { LAYOUT, Load, Plot, Table, Tile, money, n, pct, words } from "../ui";
 
 const COLORS = ["#338ced", "#e76624", "#00a888"];
@@ -28,8 +29,8 @@ export function Portfolio({ symbol }: { symbol: string | null }) {
   const run = async () => { set({ busy: true }); try { const list = mine ? pos.data.filter((p: Any) => p.quantity > 0).map((p: Any) => p.symbol) : syms.split(/[\s,]+/).filter(Boolean); set({ d: await api("/portfolio", { json: { symbols: list, capital: Number(cap), basis, max_weight: Number(mx) / 100, use_positions: mine } }) }); } catch (e) { set({ e: (e as ApiError).message }); } };
   const d = s.d, p = d && (d.plans[plan]?.error ? null : d.plans[plan]);
   return <div className="page">
-    <section><h3>Your holdings</h3><Load q={pos} what="holdings">{() => <>
-      <Table head={["Symbol", "Quantity", "Average price", "Price", "Value", "Gain", ""]} rows={rows.map((r, i) => { const live = pos.data.find((x: Any) => x.symbol === r.symbol); const ed = (k: string) => (e: Any) => setRows(rows.map((x, j) => (j === i ? { ...x, [k]: e.target.value } : x))); return [<input aria-label="Symbol" value={r.symbol} onChange={ed("symbol")} />, <input aria-label="Quantity" type="number" value={r.quantity} onChange={ed("quantity")} />, <input aria-label="Average price" type="number" value={r.avg_price} onChange={ed("avg_price")} />, n(live?.price), money(live?.value), money(live?.pnl), <button onClick={() => setRows(rows.filter((_, j) => j !== i))}>Remove</button>]; })} />
+    <section><h3>Your holdings</h3>{mode.hosted && <p className="muted">Saved in this browser only. They are sent to the server when it needs to price them or measure risk, and are not stored there.</p>}<Load q={pos} what="holdings">{() => <>
+      {!rows.length ? <p className="muted">None yet. Add what you own to see its value here and to size recommendations around it.</p> : <Table head={["Symbol", "Quantity", "Average price", "Price", "Value", "Gain", ""]} rows={rows.map((r, i) => { const live = pos.data.find((x: Any) => x.symbol === r.symbol); const ed = (k: string) => (e: Any) => setRows(rows.map((x, j) => (j === i ? { ...x, [k]: e.target.value } : x))); return [<input aria-label="Symbol" value={r.symbol} onChange={ed("symbol")} />, <input aria-label="Quantity" type="number" value={r.quantity} onChange={ed("quantity")} />, <input aria-label="Average price" type="number" value={r.avg_price} onChange={ed("avg_price")} />, n(live?.price), money(live?.value), money(live?.pnl), <button onClick={() => setRows(rows.filter((_, j) => j !== i))}>Remove</button>]; })} />}
       <div className="bar flat"><button onClick={() => setRows([...rows, { symbol: symbol ?? "", quantity: "", avg_price: "" }])}>Add holding</button><button className="primary" onClick={save}>Save holdings</button><span role="status">{msg}</span></div></>}</Load></section>
     <section><h3>Build a portfolio</h3>
       <form className="bar flat" onSubmit={(e) => { e.preventDefault(); run(); }}>
@@ -48,7 +49,7 @@ export function Portfolio({ symbol }: { symbol: string | null }) {
           <h4>One-day loss that should not be exceeded</h4><Table head={["Confidence", "Forecast", "Historical", "Normal", "Cornish-Fisher", "Average loss beyond"]} rows={Object.entries<Any>(p.var_1d).map(([k, v]) => [k, ...[v.forecast, v.historical, v.parametric, v.cornish_fisher, v.expected_shortfall_forecast].map((x) => `${pct(x, 2)} (${money(x * d.capital)})`)])} />
           {p.var_backtest && <p className="muted">95% VaR was breached on {p.var_backtest.breaches} of {p.var_backtest.days} days, and {n(p.var_backtest.expected, 0)} were expected (p = {n(p.var_backtest.kupiec_p, 2)}).</p>}
           <h4>If you had held these weights (in-sample)</h4><div className="tiles">{[["Annual return", pct(p.history.cagr)], ["Sharpe", n(p.history.sharpe)], ["Sortino", n(p.history.sortino)], ["Worst fall", pct(p.history.max_drawdown)], ["Beta", n(p.history.beta)], ["Information ratio", n(p.history.information_ratio)], ["Tracking error", pct(p.history.tracking_error)]].map(([k, v]) => <Tile key={k} label={k}>{v}</Tile>)}</div>
-          <p><a className="btn" target="_blank" rel="noreferrer" href={`/api/portfolio/report?symbols=${d.symbols.map(encodeURIComponent).join(",")}&weights=${d.symbols.map((x: string) => p.weights[x]).join(",")}`}>Open full QuantStats report</a></p></>}
+          {!mode.hosted && <p><a className="btn" target="_blank" rel="noreferrer" href={`/api/portfolio/report?symbols=${d.symbols.map(encodeURIComponent).join(",")}&weights=${d.symbols.map((x: string) => p.weights[x]).join(",")}`}>Open full QuantStats report</a></p>}</>}
       </>}</section>
   </div>;
 }

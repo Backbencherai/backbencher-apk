@@ -1,5 +1,7 @@
 import { useSyncExternalStore } from "react";
 import type { Any } from "./api";
+import { direct } from "./direct";
+import { mode } from "./mode";
 
 type State = { quotes: Record<string, Any>; connected: boolean; feed: Any; news: Record<string, number>; health: Record<string, Any> };
 let state: State = { quotes: {}, connected: false, feed: null, news: {}, health: {} };
@@ -29,10 +31,16 @@ function connect() {
   };
 }
 
+const own = direct({
+  quote: (q) => set({ quotes: { ...state.quotes, [q.symbol]: q } }),
+  status: (feed, connected) => set({ feed, connected }),
+  news: (s) => set({ news: { ...state.news, [s]: (state.news[s] ?? 0) + 1 } }),
+});
 export const stream = {
-  start() { if (!running) { running = true; connect(); } },
-  stop() { running = false; clearTimeout(timer); const w = ws; ws = null; w?.close(); set({ quotes: {}, connected: false }); },
+  start() { if (mode.hosted) return own.start(); if (!running) { running = true; connect(); } },
+  stop() { if (mode.hosted) { own.stop(); set({ quotes: {}, connected: false }); return; } running = false; clearTimeout(timer); const w = ws; ws = null; w?.close(); set({ quotes: {}, connected: false }); },
   want(symbols: string[], news: string | null) {
+    if (mode.hosted) return own.want(symbols, news);
     wanted = JSON.stringify({ symbols, news });
     if (ws?.readyState === WebSocket.OPEN) ws.send(wanted);
   },

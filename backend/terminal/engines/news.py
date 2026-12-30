@@ -244,11 +244,18 @@ class NewsEngine:
             self._backfilling.add(symbol)
         try:
             prof, now, n = self.profile(symbol), utcnow(), 0
-            for k in range(1, months + 1):
-                b, a = now - timedelta(days=30 * k), now - timedelta(days=30 * (k + 1))
-                have = self.db.one("SELECT COUNT(*) n FROM articles a JOIN article_links l ON l.article_id=a.id WHERE l.symbol=? AND a.published_at BETWEEN ? AND ?", (symbol, iso(a), iso(b)))["n"]
-                if have < 5:
-                    n += self._store(prof, self.p.web_news(f'"{prof["aliases"][0]}"', a, b), a)["new"]
+            spans = [(now - timedelta(days=30 * (k + 1)), now - timedelta(days=30 * k)) for k in range(1, months + 1)]
+            need = [(a, b) for a, b in spans if self.db.one("SELECT COUNT(*) n FROM articles a JOIN article_links l ON l.article_id=a.id WHERE l.symbol=? AND a.published_at BETWEEN ? AND ?", (symbol, iso(a), iso(b)))["n"] < 5]
+            with ThreadPoolExecutor(3, thread_name_prefix="archive") as ex:
+                got = [(a, ex.submit(self.p.web_news, f'"{prof["aliases"][0]}"', a, b)) for a, b in need]
+            failed = None
+            for a, f in got:
+                try:
+                    n += self._store(prof, f.result(), a)["new"]
+                except DataUnavailable as e:
+                    failed = e
+            if failed and not n:
+                raise failed
             return n
         finally:
             with self._lock:

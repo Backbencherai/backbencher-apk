@@ -7,15 +7,21 @@ from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from .compact import COMPACT
+
+UI = Path(__file__).parent / "ui"  # present only in the Vercel bundle
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="TERMINAL_", env_file=".env", extra="ignore")
 
-    data_dir: Path = Path("data")
+    data_dir: Path = Path("/tmp/terminal" if COMPACT else "data")
+    # Compact hosting has no user accounts. Set this to ask every visitor for one shared password.
+    password: str = ""
     # "simulated" exists for tests and demos only. It is never selected automatically, and the UI shows
     # a permanent banner while it is on.
     data_provider: Literal["yahoo", "simulated"] = "yahoo"
-    static_dir: Path | None = None
+    static_dir: Path | None = UI if UI.exists() else None
 
     # security
     cookie_secure: bool = True

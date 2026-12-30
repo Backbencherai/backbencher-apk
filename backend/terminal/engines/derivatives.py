@@ -5,9 +5,12 @@ import threading
 from datetime import date
 
 import numpy as np
-import QuantLib as ql
 
+from ..compact import COMPACT, options
 from ..util import InvalidInput
+
+if not COMPACT:
+    import QuantLib as ql
 
 _ql_lock = threading.RLock()  # QuantLib's evaluation date is process-global
 DAY_COUNTS = {"30/360": lambda: ql.Thirty360(ql.Thirty360.BondBasis), "ACT/ACT": lambda: ql.ActualActual(ql.ActualActual.ISDA), "ACT/365": lambda: ql.Actual365Fixed()}
@@ -21,6 +24,8 @@ def bond_analytics(clean_price: float, coupon_pct: float, freq: int, maturity: d
     """Price is per 100 of face. Coupon dates roll back from maturity. Yield is compounded at the coupon frequency."""
     if maturity <= settle:
         raise InvalidInput("The bond has matured")
+    if COMPACT:
+        raise InvalidInput("Bond analytics need the full server version")
     with _ql_lock:
         ql.Settings.instance().evaluationDate = _d(settle)
         dc = DAY_COUNTS[day_count]()
@@ -57,6 +62,8 @@ def option_price(spot: float, strike: float, days: int, r: float, vol: float, ki
     """NSE options are European. Rates are continuously compounded. Vega is per vol point and theta per calendar day."""
     if min(spot, strike, days, vol) <= 0 or kind not in ("CE", "PE"):
         raise InvalidInput("Spot, strike, days and volatility must be positive, and the type must be CE or PE")
+    if COMPACT and not american:
+        return options.price(spot, strike, days, r, vol, kind, q)
     with _ql_lock:
         o, _ = _bsm(spot, strike, days, r, q, vol, kind, american)
         out = {"price": o.NPV(), "delta": o.delta(), "gamma": o.gamma(), "theta_per_day": o.theta() / 365}
@@ -73,6 +80,9 @@ def implied_vol(price: float, spot: float, strike: float, days: int, r: float, k
     """None when no volatility reproduces the price: stale quote, or a price outside no-arbitrage bounds."""
     if min(price or 0, spot or 0, strike or 0, days or 0) <= 0:
         return None
+    if COMPACT and not american:
+        v = options.implied_vol(price, spot, strike, days, r, kind, q)
+        return v if v and 2e-3 < v < 4.9 else None
     with _ql_lock:
         o, proc = _bsm(spot, strike, days, r, q, 0.2, kind, american)
         try:

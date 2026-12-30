@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { type Any, enc, useApi } from "../api";
+import { type Any, enc, useWithHistory } from "../api";
 import { useStream } from "../stream";
 import { Diverge, LAYOUT, Load, Plot, Table, Tile, n, sg, tone, when, words } from "../ui";
 
@@ -16,8 +16,9 @@ function Daily({ d }: { d: Any[] }) {
 
 export function Sentiment({ symbol }: { symbol: string }) {
   const st = useStream();
-  const q = useApi(`/sentiment/${enc(symbol)}`, [st.news[symbol] ?? 0]);
+  const q = useWithHistory(`/sentiment/${enc(symbol)}`, [st.news[symbol] ?? 0]);
   return <Load q={q} what="sentiment (the first run loads the language models)">{(d) => <div className="pad">
+    {q.waiting && <div className="note" role="status">This month is ready. Older news is still being read, so the mid and long term rows will fill in shortly.</div>}
     {d.degraded && <div className="note warn" role="alert">FinBERT is not running, so these scores come from the word list alone and are less reliable.</div>}
     {!d.usable && <div className="note bad" role="alert">Not used in recommendations: {d.overall.reliable ? d.feed.reason : "fewer than 5 company articles this month"}.</div>}
     <div className="tiles"><Tile label="This month" cls={tone(d.overall.score, 0.15)} sub={words(d.overall.label.toLowerCase())}>{sg(d.overall.score)}</Tile><Tile label="Last 7 days vs earlier" cls={tone(d.momentum)}>{sg(d.momentum)}</Tile>

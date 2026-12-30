@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tests: ["tests/test_quant.py tests/test_data_integrity.py tests/test_training.py", "tests/test_engines.py", "tests/test_api.py"]
+        tests: ["tests/test_quant.py tests/test_data_integrity.py tests/test_training.py", "tests/test_engines.py", "tests/test_api.py", "tests/test_compact.py"]
     defaults: { run: { working-directory: backend } }
     steps:
       - uses: actions/checkout@v4
@@ -30,6 +30,8 @@ jobs:
       - run: uv sync --frozen
         working-directory: backend
       - run: npm ci && npm install --no-save playwright && npx playwright install --with-deps chromium
+        working-directory: frontend
+      - run: npx tsc --noEmit && node --test e2e/stream.test.mjs
         working-directory: frontend
       - run: scripts/e2e.sh
       - uses: actions/upload-artifact@v4

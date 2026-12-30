@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { holdings, mode } from "./mode";
 
 // Payloads are assembled by several Python engines; panels read them defensively and show "–" for null.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -8,7 +9,18 @@ export class ApiError extends Error {
   constructor(message: string, public status: number, public detail?: Any) { super(message); }
 }
 
-export async function api(path: string, init?: RequestInit & { json?: unknown }): Promise<Any> {
+type Init = RequestInit & { json?: unknown };
+/** Hosted: holdings live in this browser and travel with the requests that need them. */
+function local(path: string, init?: Init): [string, Init | undefined] {
+  if (path === "/positions") {
+    if (init?.method === "PUT") localStorage.setItem("holdings", JSON.stringify((init.json as Any[]).filter((p) => p.quantity)));
+    return ["/positions/value", { signal: init?.signal, method: "POST", json: init?.method === "PUT" ? init.json : holdings() }];
+  }
+  return path === "/portfolio" || path.startsWith("/recommend/") ? [path, { ...init, json: { ...(init?.json as object), positions: holdings() } }] : [path, init];
+}
+
+export async function api(path: string, init?: Init): Promise<Any> {
+  if (mode.hosted) [path, init] = local(path, init);
   const { json, ...rest } = init ?? {};
   let r: Response;
   try {
@@ -20,12 +32,18 @@ export async function api(path: string, init?: RequestInit & { json?: unknown })
   const b = await r.json().catch(() => null);
   if (!r.ok) {
     if (r.status === 401 && path !== "/login" && path !== "/me") window.dispatchEvent(new Event("signed-out"));
-    throw new ApiError(b?.error?.message ?? (Array.isArray(b?.detail) ? `${b.detail[0].loc?.at(-1)}: ${b.detail[0].msg}` : "The request failed"), r.status, b?.error?.detail);
+    throw new ApiError(b?.error?.message ?? (r.status === 504 ? "This took longer than the host allows. Try again in a moment" : Array.isArray(b?.detail) ? `${b.detail[0].loc?.at(-1)}: ${b.detail[0].msg}` : "The request failed"), r.status, b?.error?.detail);
   }
   return b;
 }
 
 export const enc = encodeURIComponent;
+
+/** Compact hosting answers with this month's news first. This shows that, then swaps in the answer that includes older news. */
+export function useWithHistory(path: string, deps: unknown[] = []) {
+  const q = useApi(path, deps), more = useApi(q.data?.history_pending ? `${path}?history=true` : null);
+  return { ...q, data: more.data ?? q.data, waiting: !!q.data?.history_pending && more.loading };
+}
 
 export function useApi(path: string | null, deps: unknown[] = []) {
   const [s, set] = useState<{ data: Any; error: ApiError | null; loading: boolean; path: string | null }>({ data: null, error: null, loading: !!path, path });

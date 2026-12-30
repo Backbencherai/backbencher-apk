@@ -12,42 +12,47 @@ from dataclasses import dataclass
 from math import lgamma, log, pi
 
 import numpy as np
-from numba import njit
 from scipy import stats
 from scipy.optimize import minimize
 
+from ..compact import COMPACT
 from ..util import InsufficientData
 
 MIN_OBS = 500
 
 
-@njit(cache=True)
-def _filter(p, r, x, lv0, eabs, lv):
-    mu, om, al, ga, be = p[0], p[1], p[2], p[3], p[4]
-    lv[0] = lv0
-    k = x.shape[1]
-    for t in range(len(r)):
-        z = (r[t] - mu) * np.exp(-0.5 * lv[t])
-        v = om + be * lv[t] + al * (abs(z) - eabs) + ga * z
-        for j in range(k):
-            v += p[5 + j] * x[t, j]
-        lv[t + 1] = min(max(v, -20.0), 20.0)
+if COMPACT:
+    from ..compact.egarch import filter_ as _filter
+    from ..compact.egarch import simulate as _simulate
+else:
+    from numba import njit
 
+    @njit(cache=True)
+    def _filter(p, r, x, lv0, eabs, lv):
+        mu, om, al, ga, be = p[0], p[1], p[2], p[3], p[4]
+        lv[0] = lv0
+        k = x.shape[1]
+        for t in range(len(r)):
+            z = (r[t] - mu) * np.exp(-0.5 * lv[t])
+            v = om + be * lv[t] + al * (abs(z) - eabs) + ga * z
+            for j in range(k):
+                v += p[5 + j] * x[t, j]
+            lv[t + 1] = min(max(v, -20.0), 20.0)
 
-@njit(cache=True)
-def _simulate(p, lv1, xT, rho, eabs, z):
-    n, h = z.shape
-    mean = np.zeros(h)
-    k = len(xT)
-    for i in range(n):
-        lv = lv1
-        for s in range(h):
-            mean[s] += np.exp(lv)
-            v = p[1] + p[4] * lv + p[2] * (abs(z[i, s]) - eabs) + p[3] * z[i, s]
-            for j in range(k):  # news intensity decays back to normal while we look ahead
-                v += p[5 + j] * xT[j] * rho[j] ** (s + 1)
-            lv = min(max(v, -20.0), 20.0)
-    return mean / n
+    @njit(cache=True)
+    def _simulate(p, lv1, xT, rho, eabs, z):
+        n, h = z.shape
+        mean = np.zeros(h)
+        k = len(xT)
+        for i in range(n):
+            lv = lv1
+            for s in range(h):
+                mean[s] += np.exp(lv)
+                v = p[1] + p[4] * lv + p[2] * (abs(z[i, s]) - eabs) + p[3] * z[i, s]
+                for j in range(k):  # news intensity decays back to normal while we look ahead
+                    v += p[5 + j] * xT[j] * rho[j] ** (s + 1)
+                lv = min(max(v, -20.0), 20.0)
+        return mean / n
 
 
 def _eabs(nu: float) -> float:

@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
+from ..compact import COMPACT, optimise
 from ..config import Settings
 from ..util import InsufficientData, InvalidInput, TerminalError
 from .volatility import kupiec
@@ -54,13 +55,18 @@ class PortfolioEngine:
         return px
 
     def _cov(self, rets: pd.DataFrame, vols: dict[str, float]) -> pd.DataFrame:
-        from pypfopt import risk_models
-        S = risk_models.CovarianceShrinkage(rets, returns_data=True, frequency=self.s.trading_days).ledoit_wolf()
+        if COMPACT:
+            S, psd = optimise.covariance(rets, self.s.trading_days), optimise.psd
+        else:
+            from pypfopt import risk_models
+            S, psd = risk_models.CovarianceShrinkage(rets, returns_data=True, frequency=self.s.trading_days).ledoit_wolf(), risk_models.fix_nonpositive_semidefinite
         sd = np.sqrt(np.diag(S))
         v = np.array([vols.get(c) or sd[i] for i, c in enumerate(rets.columns)])
-        return risk_models.fix_nonpositive_semidefinite(pd.DataFrame(S.to_numpy() / np.outer(sd, sd) * np.outer(v, v), rets.columns, rets.columns))
+        return psd(pd.DataFrame(S.to_numpy() / np.outer(sd, sd) * np.outer(v, v), rets.columns, rets.columns))
 
     def _weights(self, mu: pd.Series, S: pd.DataFrame, rets: pd.DataFrame, cap: float, riskfolio: bool = True) -> dict[str, dict | str]:
+        if COMPACT:
+            return self._weights_compact(mu, S, rets, cap, riskfolio)
         from pypfopt import EfficientFrontier
         out: dict = {}
 
@@ -102,6 +108,20 @@ class PortfolioEngine:
         out["equal_weight"] = {c: 1 / len(rets.columns) for c in rets.columns}
         return out
 
+    def _weights_compact(self, mu: pd.Series, S: pd.DataFrame, rets: pd.DataFrame, cap: float, more: bool) -> dict[str, dict | str]:
+        jobs = {"max_sharpe": lambda: optimise.max_sharpe(mu, S, cap, self.s.risk_free_rate), "min_volatility": lambda: optimise.min_volatility(S, cap)}
+        if more:
+            jobs |= {"risk_parity": lambda: optimise.risk_parity(S), "min_cvar": lambda: optimise.min_cvar(rets, cap)}
+            if len(rets.columns) >= 3:
+                jobs["hierarchical_risk_parity"] = lambda: optimise.hierarchical_risk_parity(rets)
+        out: dict = {}
+        for name, go in jobs.items():
+            try:
+                out[name] = go()
+            except (ValueError, np.linalg.LinAlgError) as x:
+                out[name] = f"Not solved: {str(x)[:140]}"
+        return out | {"equal_weight": {c: 1 / len(rets.columns) for c in rets.columns}}
+
     def _walk_forward(self, rets: pd.DataFrame, betas_mkt: pd.Series, cap: float) -> dict:
         """Refit every 21 days on the previous 252 and hold. This is the honest comparison between methods."""
         acc: dict[str, list[pd.Series]] = {}
@@ -127,6 +147,8 @@ class PortfolioEngine:
         return out
 
     def _metrics(self, r: pd.Series, bench: pd.Series) -> dict:
+        if COMPACT:
+            return optimise.metrics(r, bench, self.s.risk_free_rate)
         import quantstats as qs
         rf = self.s.risk_free_rate
         st = qs.stats
@@ -193,6 +215,12 @@ class PortfolioEngine:
                 "assumptions": {"risk_free_rate": self.s.risk_free_rate, "equity_risk_premium": self.s.equity_risk_premium, "expected_returns": "CAPM"}, "warnings": warn}
 
     def _frontier(self, mu: pd.Series, S: pd.DataFrame, cap: float) -> list[dict]:
+        if COMPACT:
+            try:
+                return optimise.frontier(mu, S, cap)
+            except ValueError as x:
+                log.info("frontier not solved: %s", x)
+                return []
         from pypfopt import EfficientFrontier
         try:
             e = EfficientFrontier(mu, S, weight_bounds=(0, cap))
@@ -236,6 +264,8 @@ class PortfolioEngine:
 
     def tearsheet(self, symbols: list[str], weights: dict[str, float]) -> str:
         """QuantStats HTML report."""
+        if COMPACT:
+            raise InvalidInput("The QuantStats report needs the full server version")
         import tempfile
         from pathlib import Path
 

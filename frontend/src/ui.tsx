@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useRef } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import type { Any, ApiError } from "./api";
 
 const ok = (x: unknown): x is number => typeof x === "number" && Number.isFinite(x);
@@ -23,8 +23,13 @@ export function Status({ kind, children, title }: { kind: "good" | "warn" | "bad
 export function Tile({ label, children, sub, cls = "" }: { label: string; children: ReactNode; sub?: ReactNode; cls?: string }) {
   return <div className="tile"><div className="tl">{label}</div><div className={`tv ${cls}`}>{children}</div>{sub != null && <div className="ts">{sub}</div>}</div>;
 }
+function Loading({ what }: { what: string }) {
+  const [slow, set] = useState(false);
+  useEffect(() => { const t = setTimeout(() => set(true), 5000); return () => clearTimeout(t); }, []);
+  return <div className="empty loading" role="status"><span>Loading {what}…</span><i aria-hidden />{slow && <span>The first look at a security takes longer, because everything is fetched and calculated fresh.</span>}</div>;
+}
 export function Load({ q, children, what }: { q: { data: Any; error: ApiError | null; loading: boolean; reload: () => void }; children: (d: Any) => ReactNode; what: string }) {
-  if (!q.data && q.loading) return <div className="empty" role="status">Loading {what}…</div>;
+  if (!q.data && q.loading) return <Loading what={what} />;
   if (!q.data && q.error) return <div className="empty" role="alert"><b>{q.error.message}</b><button onClick={q.reload}>Try again</button></div>;
   if (!q.data) return null;
   return <>{q.error && <div className="note bad" role="alert">Showing earlier data. Refresh failed: {q.error.message}</div>}{children(q.data)}</>;

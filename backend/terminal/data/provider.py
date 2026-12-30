@@ -135,3 +135,9 @@ def validate_ohlcv(df: pd.DataFrame, symbol: str) -> tuple[pd.DataFrame, list[st
         days = ", ".join(str(d.date()) for d in df.index[jumps][:3])
         issues.append(f"{int(jumps.sum())} moves above 40% in one bar ({days}): check for an unadjusted corporate action")
     return df, issues
+
+
+def is_reset(symbol: str, price: float, prev: float | None, last: float) -> bool:
+    """Yahoo sometimes reports an index at exactly yesterday's close when it is somewhere else (`last`).
+    Only for indices: a share really can close exactly where it did the day before."""
+    return symbol.startswith("^") and bool(prev) and abs(price / prev - 1) < 1e-6 and abs(last / prev - 1) > 2e-4

@@ -7,7 +7,7 @@ import logging
 import random
 import time
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from email.utils import parsedate_to_datetime
 
 import pandas as pd
@@ -16,8 +16,9 @@ import yfinance as yf
 from bs4 import BeautifulSoup
 from yfinance.exceptions import YFException, YFRateLimitError
 
-from ..util import DataUnavailable, num, utcnow
-from .provider import MarketDataProvider, Quote, RawArticle, Statements, TickHandler
+from ..market_calendar import previous_session
+from ..util import DataUnavailable, TTLCache, num, utcnow
+from .provider import MarketDataProvider, Quote, RawArticle, Statements, TickHandler, is_reset
 
 log = logging.getLogger(__name__)
 
@@ -85,6 +86,14 @@ def parse_rss(xml: bytes) -> list[RawArticle]:
     return out
 
 
+def previous_close(symbol: str, close: pd.Series, day: date) -> float | None:
+    c = close[close.index < pd.Timestamp(day)]
+    if c.empty:
+        return None
+    expected = previous_session(symbol, day)
+    return None if expected and c.index[-1].date() != expected else float(c.iloc[-1])
+
+
 class YahooProvider(MarketDataProvider):
     name = "yahoo"
 
@@ -93,6 +102,21 @@ class YahooProvider(MarketDataProvider):
         return [{"symbol": q["symbol"], "name": q.get("longname") or q.get("shortname") or q["symbol"],
                  "type": (q.get("quoteType") or "EQUITY").lower(), "exchange": q.get("exchDisp") or q.get("exchange"),
                  "sector": q.get("sector"), "industry": q.get("industry")} for q in r if q.get("symbol")]
+
+    def __init__(self):
+        self._daily = TTLCache(2000, error_ttl=60)
+
+    def _previous_close(self, symbol: str, when: pd.Timestamp, zone: str | None) -> float | None:
+        """Close of the session before the one `when` falls in, from the daily bars.
+
+        Yahoo's own previousClose is missing for Indian securities, and its chartPreviousClose can be days old. If the
+        bar of the session just before is not there, the answer is None: no change is better than a wrong one."""
+        day = when.tz_convert(zone or "UTC").date()
+        try:
+            c = self._daily.get((symbol, day), 1800, lambda: self.history(symbol, "1mo")).Close.dropna()
+        except DataUnavailable:
+            return None
+        return previous_close(symbol, c, day)
 
     def quote(self, symbol: str) -> Quote:
         def go():
@@ -105,8 +129,12 @@ class YahooProvider(MarketDataProvider):
                 raise ValueError("no regular market price")
             when = ts if isinstance(ts, datetime) else datetime.fromtimestamp(float(ts), UTC)
             op = num(h["Open"].iloc[0]) if len(h) else None
+            prev = self._previous_close(symbol, pd.Timestamp(when), meta.get("exchangeTimezoneName"))
+            bars = h["Close"].dropna()
+            if len(bars) and is_reset(symbol, price, prev, float(bars.iloc[-1])):
+                price, when = float(bars.iloc[-1]), bars.index[-1]
             return Quote(symbol, price, pd.Timestamp(when).to_pydatetime().astimezone(UTC), utcnow(), "yahoo", "poll",
-                         num(meta.get("previousClose")) or num(meta.get("chartPreviousClose")), op,
+                         prev, op,
                          num(meta.get("regularMarketDayHigh")), num(meta.get("regularMarketDayLow")),
                          num(meta.get("regularMarketVolume")), None, None, meta.get("currency"))
         return _retry(f"a quote for {symbol}", go, 2)

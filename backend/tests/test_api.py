@@ -86,6 +86,9 @@ def test_websocket_streams(client):
         got = []
         while not any(m["type"] == "quote" for m in got) and len(got) < 50:
             got.append(json.loads(w.receive_text()))
+        w.close()
+        while w.receive()["type"] != "websocket.close":  # the server must finish tidying up before the client cancels it
+            pass
     x = next(m for m in got if m["type"] == "quote")["quote"]
     assert x["symbol"] == "RELIANCE.NS" and x["price"] > 0 and x["simulated"] is True and x["state"]
     assert any(m["type"] == "error" for m in got)

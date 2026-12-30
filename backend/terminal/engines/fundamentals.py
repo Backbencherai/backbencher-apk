@@ -132,7 +132,7 @@ class FundamentalsEngine:
             last = pd.Timestamp(mc.last_completed_session(symbol))
             if completed_only and df.index[-1] > last:
                 df = df[df.index <= last]
-                iss = [*iss, "Excluded today's unfinished bar"]
+                iss = [*iss, "Today's bar is not final yet, so it is left out"]
             if df.empty:
                 raise InsufficientData(f"No completed bars for {symbol}")
             if (last - df.index[-1]).days > 7:
